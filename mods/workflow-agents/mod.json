@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "Chain Accounts",
+  "overlay": {
+    "kind": "dialog",
+    "width": 700,
+    "height": 0.85
+  },
+  "palette": [
+    {
+      "title": "Chain: аккаунты агентов",
+      "command": "mod.open",
+      "args": {
+        "name": "workflow-agents"
+      },
+      "group": "Agents",
+      "words": "chain accounts limits coordinator handoff профили аккаунты лимиты координатор"
+    }
+  ]
+}

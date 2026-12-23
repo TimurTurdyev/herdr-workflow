@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "title": "Workflow Settings",
+  "overlay": {
+    "kind": "dialog",
+    "width": 760
+  },
+  "palette": [
+    {
+      "title": "Workflow Settings",
+      "command": "mod.open",
+      "args": {
+        "name": "workflow-preferences"
+      },
+      "group": "Workflow",
+      "words": "preferences language english russian file opening editor accounts team usage herdr settings настройки язык английский русский открытие файлов редактор аккаунты команда расход"
+    }
+  ]
+}

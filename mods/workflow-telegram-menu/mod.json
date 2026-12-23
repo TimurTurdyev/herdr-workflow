@@ -1,0 +1,14 @@
+{
+  "place": "none",
+  "title": "Telegram",
+  "overlay": { "kind": "dialog", "width": 340 },
+  "palette": [
+    {
+      "title": "Telegram: управление чатами",
+      "command": "mod.open",
+      "args": { "name": "workflow-telegram-menu" },
+      "group": "Workflow",
+      "words": "telegram chats messages archives project чаты телеграм переписка архив"
+    }
+  ]
+}

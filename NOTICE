@@ -1,0 +1,13 @@
+Herdr Workflow
+Copyright 2026 Herdr Workflow contributors
+
+The original code and modifications contributed to Herdr Workflow are
+licensed under the Apache License, Version 2.0. See LICENSE.
+
+This project incorporates work from Herdr and Herdr Power Tools.
+See third_party/herdr-powertools/NOTICE for upstream attributions and
+third_party/herdr-powertools/LICENSE for their Apache 2.0 terms.
+
+Where included, the navigation component and the file icons retain
+their MIT licenses. Their license files are in the respective component
+directories. Each distribution lists the included components in ORIGINS.md.

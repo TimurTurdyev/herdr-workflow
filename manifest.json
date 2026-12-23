@@ -1,0 +1,237 @@
+{
+  "name": "herdr-workflow",
+  "title": "Полная раскладка",
+  "commit": "42b49c2e962ac36d77712cdf3536f045c1a5d286",
+  "license": "Apache-2.0",
+  "entry": "Сначала проверьте совпадения в профиле. Перенесите только новые папки из mods/ и файл layouts/herdr-workflow.json, если его еще нет. Выберите herdr-workflow (layout.switch).",
+  "mods": [
+    {
+      "name": "workflow-usage",
+      "source": "agent-usage",
+      "needs": [
+        "workflow-agents",
+        "workflow-preferences"
+      ]
+    },
+    {
+      "name": "workflow-navigation",
+      "source": "back-and-forward",
+      "needs": []
+    },
+    {
+      "name": "workflow-agents",
+      "source": "chain-accounts",
+      "needs": [
+        "workflow-usage",
+        "workflow-preferences"
+      ]
+    },
+    {
+      "name": "workflow-git",
+      "source": "changes-repos",
+      "needs": [
+        "workflow-editor",
+        "workflow-diff"
+      ]
+    },
+    {
+      "name": "workflow-context",
+      "source": "context-bar",
+      "needs": [
+        "workflow-pane"
+      ]
+    },
+    {
+      "name": "workflow-editor",
+      "source": "file-editor",
+      "needs": []
+    },
+    {
+      "name": "workflow-files",
+      "source": "files-repos",
+      "needs": [
+        "workflow-git",
+        "workflow-editor",
+        "workflow-diff",
+        "workflow-preferences"
+      ]
+    },
+    {
+      "name": "workflow-diff",
+      "source": "git-diff",
+      "needs": [
+        "workflow-editor",
+        "workflow-preferences"
+      ]
+    },
+    {
+      "name": "workflow-goto",
+      "source": "go-to-file",
+      "needs": [
+        "workflow-editor"
+      ]
+    },
+    {
+      "name": "workflow-privacy",
+      "source": "hide-names",
+      "needs": []
+    },
+    {
+      "name": "workflow-keys",
+      "source": "key-help",
+      "needs": []
+    },
+    {
+      "name": "workflow-new",
+      "source": "new-menu-chain",
+      "needs": []
+    },
+    {
+      "name": "workflow-pane",
+      "source": "pane-names",
+      "needs": [
+        "workflow-context"
+      ]
+    },
+    {
+      "name": "workflow-search",
+      "source": "project-search",
+      "needs": [
+        "workflow-editor",
+        "workflow-preferences"
+      ]
+    },
+    {
+      "name": "workflow-tabs",
+      "source": "sheet-tabs-git",
+      "needs": [
+        "workflow-git",
+        "workflow-editor",
+        "workflow-diff",
+        "workflow-new",
+        "workflow-preferences"
+      ]
+    },
+    {
+      "name": "workflow-sidebar",
+      "source": "side-names",
+      "needs": [
+        "workflow-preferences"
+      ]
+    },
+    {
+      "name": "workflow-telegram-chats",
+      "source": "telegram-chats",
+      "needs": [
+        "workflow-preferences"
+      ]
+    },
+    {
+      "name": "workflow-telegram",
+      "source": "telegram-inbox",
+      "needs": [
+        "workflow-telegram-menu",
+        "workflow-preferences"
+      ]
+    },
+    {
+      "name": "workflow-telegram-menu",
+      "source": "telegram-menu",
+      "needs": [
+        "workflow-preferences"
+      ]
+    },
+    {
+      "name": "workflow-toast",
+      "source": "toast-names",
+      "needs": []
+    },
+    {
+      "name": "workflow-preferences",
+      "source": "workflow-settings",
+      "needs": []
+    }
+  ],
+  "layout": "layouts/herdr-workflow.json",
+  "places": [],
+  "linkHandlers": [
+    "workflow-git"
+  ],
+  "soft": [
+    {
+      "mod": "workflow-search",
+      "without": "powertools-settings",
+      "external": true,
+      "effect": "Нет пункта Configure external apps... в меню результата. Это мод Herdr Power Tools, в архивах его нет. Свой список программ можно задать в external-apps.json в папке Herdr."
+    }
+  ],
+  "keysExample": {
+    "layout:herdr-workflow": {
+      "cmd-/": "mod.open:workflow-keys",
+      "cmd-alt-t": "mod.open:workflow-telegram-chats"
+    }
+  },
+  "programs": [
+    "Herdr для macOS с hc",
+    "git",
+    "node 18+",
+    "python3 3.11+",
+    "perl",
+    "ripgrep",
+    "tmux для замера недельного лимита, без него остальной расход считается",
+    "chain в ~/.local/bin/chain или файл, выбранный в аккаунтах: команда проекта, роли, история назначений",
+    "workflow-chat в ~/.local/bin для Telegram"
+  ],
+  "shared": {
+    "names.hidden": "Режим скрытых имен один на все моды, в том числе Herdr Power Tools.",
+    "names.boot": "Когда этот режим сбросить после нового запуска Herdr.",
+    "layout": "Ключ Herdr: выбранная раскладка.",
+    "sidebar.width": "Ключ Herdr: ширина боковой колонки.",
+    "agents.sort": "Ключ Herdr: порядок агентов в боковой колонке.",
+    "space.colors": "Ключ Herdr: цвета пространств.",
+    "workspace.panels": "Ключ Herdr: какие панели показывать в строке вкладок.",
+    "new-menu.agents": "Ключ Herdr: список агентов меню новой вкладки."
+  },
+  "common": [
+    {
+      "name": "<агент>-quota.json, <агент>-quota.lock",
+      "about": "Замер недельного лимита в папке Herdr и его блокировка. Пишет workflow-usage, читают workflow-context и chain, поэтому имена прежние. Для отдельного профиля задайте chain переменную HERDR_APP_HOME."
+    },
+    {
+      "name": "workflow.language",
+      "about": "Язык. По умолчанию en, выбирается в Workflow Settings (мод workflow-preferences). Одно значение для всех сборок Workflow в профиле. Метку ~/.local/state/herdr-workflow/deployed.json, с которой по умолчанию был бы русский, архивы не создают."
+    },
+    {
+      "name": "workflow.opening",
+      "about": "Чем открывать файлы, выбирается в Workflow Settings. Одно значение для всех сборок Workflow в профиле."
+    },
+    {
+      "name": "workflow.telegram",
+      "about": "Метка терминала, в котором загружаются сообщения проекта."
+    },
+    {
+      "name": "chain.command",
+      "about": "Путь к chain, если он не в ~/.local/bin. Одно значение для всех сборок Workflow в профиле."
+    },
+    {
+      "name": "chain.agents",
+      "about": "Какой агент в каком аккаунте работает: пишет workflow-agents, читает боковая колонка."
+    },
+    {
+      "name": "chain.teamDraft, chain.areasDraft",
+      "about": "Несохраненные правки команды и папок. Одно значение для всех сборок Workflow в профиле."
+    },
+    {
+      "name": "chain.role, chain.program и другие метки chain.*",
+      "about": "Метки терминалов, общие с chain: кто координатор, чей аккаунт, кому передано."
+    },
+    {
+      "name": "~/.local/state/chain/handoff-*.json",
+      "about": "Ход передачи координатора. Пишет chain, мод только читает."
+    },
+    {
+      "name": "external-apps.json",
+      "about": "Список внешних программ в папке Herdr, общий с Herdr Power Tools. Мод только читает."
+    }
+  ]
+}

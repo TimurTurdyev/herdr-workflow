@@ -1,0 +1,18 @@
+{
+  "place": "none",
+  "title": "Search",
+  "palette": [
+    {
+      "title": "Search in Project",
+      "command": "workflow-search.open",
+      "group": "Search",
+      "words": "find grep replace"
+    },
+    {
+      "title": "Show Search in Tab Bar",
+      "command": "workflow-search.list-panel",
+      "group": "Search",
+      "words": "panel button tabs"
+    }
+  ]
+}

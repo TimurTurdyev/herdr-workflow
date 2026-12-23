@@ -1,0 +1,14 @@
+{
+  "place": "none",
+  "title": "Telegram",
+  "overlay": { "kind": "dialog", "width": 340 },
+  "palette": [
+    {
+      "title": "Telegram: переписка проекта",
+      "command": "mod.open",
+      "args": { "name": "workflow-telegram" },
+      "group": "Workflow",
+      "words": "telegram inbox chats messages read project чаты телеграм переписка сообщения"
+    }
+  ]
+}
