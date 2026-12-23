@@ -1,12 +1,30 @@
 # Herdr Workflow
 
-A macOS layout for [Herdr](https://herdr.dev/) with a project sidebar, agent status and usage, file search, an editor, diffs and multi-repository Git tools.
+A [Herdr](https://herdr.dev/) layout for macOS. Take a bug report from Telegram, split the work between coding agents and check the patch in Git Log.
 
-[Download v0.1.0](https://github.com/TimurTurdyev/herdr-workflow/releases/tag/v0.1.0) · [Install](INSTALL.md) · [Layout recipe](RECIPE.md) · [Licenses](ORIGINS.md)
+[Download v0.1.0](https://github.com/TimurTurdyev/herdr-workflow/releases/tag/v0.1.0) · [Install](INSTALL.md) · [Recipe for agents](RECIPE.md) · [Licenses](ORIGINS.md) · [По-русски](#о-раскладке)
 
-![Herdr Workflow showing a search result in the editor](preview.png)
+![A coordinator follows two fixes and a code review in the same window](preview.png)
 
-The screenshot uses a sample project from an earlier build. Panel buttons and the usage area have since changed.
+*Mockups with fictional data. The team features need `chain`. Telegram needs `workflow-chat`. Install these separately.*
+
+## One bug, three agents
+
+“I tapped Pay twice.” The UI agent locks the button. The reviewer tries two requests at once and still gets a duplicate. The coordinator sends that test to the API agent.
+
+Click a name on the left to join that terminal. **Needs you** flags a decision in another project. **Usage → Executors** shows who took each task, how long it took to report back and what changed on the account during that time. Other jobs can spend the same quota.
+
+## From Telegram to a task
+
+Find the report by author, date or a few words. Tick the report and the expected behavior in the local archive. Click **Copy request for these**, paste into the terminal and add the task. This puts a request with the selected IDs on the clipboard. Nothing goes out to Telegram.
+
+![Two messages selected in the checkout chat, with a local attachment available for preview](screenshots/telegram.png)
+
+## Check the fix in Git Log
+
+In **Git → Log**, pick the API repository. Follow the merge or search by branch, commit message or hash prefix. Click the commit, then a file on the right. The diff opens above the graph so you can see exactly where the retry logic landed.
+
+![Local and remote branches, the checkout merge and a diff for checkout.ts](screenshots/git.png)
 
 ## Pick a package
 
@@ -30,7 +48,9 @@ Original Workflow code is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOT
 
 ## О раскладке
 
-Полная раскладка. Сборка для macOS из локального репозитория, коммит 42b49c2.
+В демонстрационном проекте покупатель дважды нажал «Оплатить» и получил два заказа. В [Telegram](screenshots/telegram.png) выбираем два сообщения и копируем запрос агенту. [Координатор](preview.png) делит работу между исполнителями и отправляет задачу на независимую проверку. В [Git Log](screenshots/git.png) выбираем репозиторий, находим коммит в графе веток и открываем изменения файла.
+
+На иллюстрациях вымышленные данные. Для координации нужен `chain`, для Telegram нужен `workflow-chat`. Оба ставятся отдельно. Поиск, редактор и история Git работают и без них.
 
 ## Как открыть
 
