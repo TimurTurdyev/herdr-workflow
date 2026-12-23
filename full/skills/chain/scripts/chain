@@ -1,0 +1,2346 @@
+#!/usr/bin/env python3
+"""chain: start, follow, hand off and close chain agents in Herdr terminals.
+
+  chain run <spec> [--role R] [--program P] [--exclude P] [--handoff] [--dry-run]  agent in its own tab (also: запуск)
+  chain take <terminal> <spec> [--role R]                             task to an agent already open (взять)
+  chain status <terminal> [--turn N] [--stuck MIN] [--json]           one event of an agent (статус)
+  chain wait [<terminal>] [--timeout MIN]                             one hc wait, then status (ждать)
+  chain close <terminal> [--accepted]                                 close own agent after acceptance (закрыть)
+  chain stats [--cwd PATH] [--days N] [--json]                       local executor history
+  chain outcome <terminal> accepted|failed|handoff                    record a final result without closing
+  chain agents [<folder>] [--role R]                                  pool and choice for a project
+  chain setup [<folder>] [--role R] | chain setup init                the role a launch takes; init writes the file
+  chain mark <program> --limit K [--minutes N] | chain clear <program>
+  chain limit [<folder>] [--role R] [--json]                          own remainder vs threshold (порог)
+  chain note [--from T]                                               draft a handoff note (записка)
+  chain handoff [--note F] [--from T] [--program P] [--dry-run]       hand the coordinator to another account (передать)
+  chain adopt [--from T]                                              take over the old coordinator's agents (принять)
+  chain accounts [<folder>] | chain allow <folder> --set P=on|off | --reset   the panel's data and marks
+  chain basic <folder> --set P=on|off                                 basic support agents this project lets in
+
+Events: ход закончен, спросил, лимит, разлогинен, заблокирован, ошибка, застрял, молчит, пропал; работает - события нет.
+A block mark holds until chain clear: nothing else lifts it.
+An agent without a status (basic support) has only молчит, ошибка and пропал; close it with --accepted.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import attempts  # noqa: E402
+import events  # noqa: E402
+import handoff  # noqa: E402
+import herdr  # noqa: E402
+import kinds  # noqa: E402
+import model_catalog  # noqa: E402
+import setups  # noqa: E402
+import state  # noqa: E402
+import team  # noqa: E402
+
+START_WAIT_S = 90
+# A healthy start reports working in about a second (measured 11.12.2026); the margin is for a slow shell and Codex.
+HANDOFF_WAIT_S = 30
+# A menu on a starting agent that stays this long waits for a key nobody will press.
+DIALOG_S = 3
+MAX_HANDOFFS = 2
+START_HOLD_S = 30 * 60
+HANDOFF_LINE = re.compile(r"^\s*(?:[-*]\s*)?\**Передача \d", re.MULTILINE)
+ROLE_SUFFIX = {"executor": "exec", "reviewer": "review"}
+LOGIN_SHELLS = ("zsh", "bash", "sh", "dash", "ksh")
+SKILL_DIR = Path(__file__).resolve().parent.parent
+# Before pasting, the screen of a basic agent stays the same this long, but the wait for it is not longer than the max.
+BASIC_SETTLE_S = 1.5
+BASIC_SETTLE_MAX_S = 15
+
+
+def out(data: dict) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=1))
+
+
+def fail(code: int, message: str, **extra) -> None:
+    out({"error": message, **extra})
+    sys.exit(code)
+
+
+def in_workspace(spec: Path) -> bool:
+    return any(parent.name == ".herdr-workflow" for parent in spec.parents)
+
+
+def wrapper_of(spec: Path) -> Path:
+    """The project's home: the folder that holds .herdr-workflow with the spec, or a connected project without a workspace."""
+    try:
+        project = team.spec_project(spec)
+    except ValueError as e:
+        fail(2, str(e))
+    if not project:
+        fail(2, f"спека не в папке Workflow проекта (.herdr-workflow) и не .md в подключенном проекте без папки Workflow: {spec}")
+    return project
+
+
+def spec_path(value: str) -> Path:
+    given = os.path.abspath(os.path.expanduser(value))
+    spec = Path(os.path.realpath(given))
+    if not spec.is_file():
+        fail(2, f"нет файла спеки: {spec}")
+    if os.path.islink(given) and not in_workspace(spec):
+        fail(2, f"спека вне папки Workflow берется по прямому пути, а не по ссылке: {given}")
+    return spec
+
+
+def task_title(text: str) -> str:
+    for line in text.lstrip("\ufeff").splitlines():
+        if not line.strip():
+            continue
+        heading = re.fullmatch(r" {0,3}#[ \t]+(.+)", line)
+        if heading:
+            title = re.sub(r"\s+#+$", "", heading[1]).strip()
+            title = " ".join("".join(c if c.isprintable() else " " for c in title).split())
+            if title and not title.startswith(("-", "#")):
+                return title if len(title) <= 42 else title[:39].rstrip() + "..."
+        break
+    return ""
+
+
+def base_name(spec: Path, role: str) -> str:
+    suffix = "-" + ROLE_SUFFIX.get(role, re.sub(r"[^a-z0-9_-]+", "", role.lower())[:8] or "agent")
+    slug = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", spec.stem).lower()
+    slug = re.sub(r"[^a-z0-9_-]+", "-", slug).strip("-") or "task"
+    return slug[:32 - len(suffix) - 3].rstrip("-") + suffix
+
+
+def free_name(base: str) -> str:
+    taken = {t.get("name") for t in herdr.hc_ls() if t.get("name")}
+    if base not in taken:
+        return base
+    n = 2
+    while f"{base}-{n}" in taken:
+        n += 1
+    return f"{base}-{n}"
+
+
+def own_program(programs: dict) -> str | None:
+    me = herdr.me()
+    if me:
+        term, _ = herdr.hc_get(me)
+        label = ((term or {}).get("labels") or {}).get("chain.program")
+        if label:
+            return label
+    for key, entry in programs.items():
+        kind = kinds.kind_of(key, entry) if entry.get("run") else None
+        if kind and kind.is_self(entry):
+            return key
+    return None
+
+
+def login_shell() -> str:
+    shell = os.environ.get("SHELL") or ""
+    if os.path.basename(shell) in LOGIN_SHELLS and os.path.isfile(shell):
+        return shell
+    return "/bin/zsh" if os.path.isfile("/bin/zsh") else "/bin/sh"
+
+
+def pick(folder: Path, spec: Path, cfg: dict, programs: dict, explicit: str | None,
+         skip: dict | None = None, dry: bool = False, every_login: bool = False, avoid: dict | None = None,
+         weight: str | None = None, inventory: bool = False, facts: dict | None = None,
+         pools: dict | None = None, launch: bool = False, balance: bool = False
+         ) -> tuple[str | None, list[str], list[str], list[dict]]:
+    """(chosen program, table, warnings, rows). Logins are checked lazily: only for the one about to be chosen,
+    or for every candidate with every_login (a list to choose from by hand).
+    A saved pool of the chosen provider picks among its profiles; launch reserves a round robin pick.
+
+    skip: {program: why} - not to be chosen this time (a successor that failed).
+    avoid: {program: why} - not chosen by chain, but fine when named (the old coordinator's own account)."""
+    warnings, skip = [], skip or {}
+    prefer = None if explicit else cfg.get("prefer")
+    patterns = cfg.get("pool", ["*"])
+    keys, w = setups.admitted(cfg, programs)
+    warnings += w
+    if facts is None and not inventory and not patterns and not keys and not explicit and not prefer:
+        fail(2, "в этом проекте не отмечен ни один аккаунт (панель аккаунтов, chain allow)", warnings=warnings)
+    literal = {p for p in patterns if not p.startswith("!") and not setups.has_glob(p)}
+    if explicit:
+        if explicit not in programs or not programs[explicit].get("run"):
+            fail(2, f"программы {explicit} с run нет в реестре Herdr")
+        refused = setups.admit(explicit, cfg, programs)
+        if refused:
+            fail(2, refused, warnings=warnings)
+        if explicit not in keys:
+            warnings.append(f"{explicit} вне пула роли ({', '.join(patterns)}): беру, раз назван явно")
+        keys = [explicit]
+    now = time.time()
+    exhausted = state.load()
+    own = own_program(programs)
+    text = f"{spec} {folder}"
+
+    def inspect_account(k):
+        cache_key = (k, tuple(sorted(cfg["threshold"].items())))
+        if facts is None or cache_key not in facts:
+            row = setups.look_at(k, programs[k], str(folder), text, now, exhausted, own, check_login=False,
+                                 threshold=cfg["threshold"])
+            if facts is None:
+                return row
+            if not row["out"]:
+                row["out"] = setups.login_problem(row, programs[k], exhausted, now)
+            facts[cache_key] = row
+        return dict(facts[cache_key])
+
+    rows = [inspect_account(k) for k in keys]
+    # Agents chain can't drive and programs not installed are noise in the table, unless named on purpose.
+    rows = [r for r in rows if (r["kind"] and not (r["out"] or "").startswith("не установлен"))
+            or inventory or r["program"] in literal or r["program"] in (explicit, prefer)]
+    order = setups.executor_order(cfg, weight, warnings) if weight else []
+    for r in rows:
+        if order and not inventory:
+            reason = setups.rank_executor(r, weight, order)
+            if reason and not r["out"]:
+                if explicit:
+                    warnings.append(f"{reason}: явное назначение")
+                else:
+                    r["out"] = reason
+        if balance and r["program"] == "grok" and r["kind"] == kinds.BASIC.name and not r["out"]:
+            usage = kinds.grok_usage(programs["grok"], now)
+            if usage:
+                r.update(usage=usage, data_at=usage["at"], left=kinds.usage_left(usage, now))
+                if not r["left"]:
+                    r["out"] = "исчерпан недельный лимит"
+        hit = setups.past(r["usage"], cfg["threshold"], now)
+        if hit and not r["out"] and r["program"] != explicit:
+            r["out"] = "за порогом: " + ", ".join(f"{setups.WINDOW_NAMES[h['window']]} {h['used']}% (порог {h['limit']}%)" for h in hit)
+    for p in skip:
+        r = next((r for r in rows if r["program"] == p), None)
+        if r and not r["out"]:
+            r["out"] = skip[p]
+    for p, why in (avoid or {}).items():
+        r = next((r for r in rows if r["program"] == p), None)
+        if r:
+            r["avoid"] = why
+    if inventory:
+        if facts is None:
+            for row in rows:
+                if not row["out"]:
+                    row["out"] = setups.login_problem(row, programs[row["program"]], exhausted, now)
+        return None, [], warnings, rows
+    while True:
+        chosen, applied = setups.choose(rows, explicit, prefer), None
+        if not chosen:
+            break
+        if not explicit and chosen != prefer:
+            fit = [r for r in rows if not r["out"] and not r.get("avoid")]
+            chosen, applied = team.repick(chosen, fit, rows, pools, launch)
+        row = next(r for r in rows if r["program"] == chosen)
+        mark = exhausted.get(chosen)
+        why = None if facts is not None else setups.login_problem(row, programs[chosen], exhausted, now)
+        if not why:
+            if mark and not dry:
+                state.clear(chosen)
+                warnings.append(f"отметка {chosen} ({mark.get('limit')}) больше не держит: снял")
+            break
+        team.settle(False)
+        row["out"] = why
+        if explicit:
+            chosen = None
+            break
+    for row in rows if every_login and facts is None else []:
+        if not row["out"] and row["program"] != chosen:
+            row["out"] = setups.login_problem(row, programs[row["program"]], exhausted, now)
+    lines = setups.table(rows, chosen, now, prefer)
+    if applied and chosen:
+        picked = team.provider(next(r for r in rows if r["program"] == chosen))
+        lines.insert(0, f"пул {picked} ({applied['scope']}): {team.STRATEGY_NAMES[applied['strategy']]}, беру {chosen}")
+    if order:
+        reason = "первый доступный по стратегии"
+        if explicit:
+            reason = "явное назначение"
+        elif prefer and chosen == prefer:
+            reason = "предпочтение в настройке"
+        lines.insert(0, f"вес {weight}, порядок {' -> '.join(order)}: "
+                        + (f"{chosen} ({reason})" if chosen else "годного исполнителя нет"))
+    if own and not order and not applied and not chosen == prefer == own:
+        lines.append(f"планировщик в {own}: свою программу беру последней")
+    if prefer and chosen != prefer:
+        row = next((r for r in rows if r["program"] == prefer), None)
+        why = row["out"] if row else outside(prefer, programs, keys, cfg)
+        line = (f"настройка берет {setups.WHOM.get(cfg.get('role'), 'агентов')} из {prefer}, а он сейчас не берется: "
+                f"{why}; " + (f"беру {chosen}" if chosen else "других годных тоже нет"))
+        warnings.append(line)
+        lines.append(line)
+    return chosen, lines, warnings, rows
+
+
+def decision(folder, spec, role, level, category, programs, explicit=None, skip=None, *,
+             dry=True, every_login=False, avoid=None, docs=None, model=None, override=None, enforce=False,
+             facts=None, common_role=False, launch=False, exception=None, area=None):
+    """launch: a real start follows, so a round robin pick is reserved until team.settle.
+    exception: (rule id, the stated complexity) from the spec; the rule's queue replaces the row's."""
+    area = area or team.area_of(folder)
+    personal = area["active"]
+    project_config = None
+    if personal:
+        for path in (setups.SHARED_FILE, folder / setups.PROJECT_FILE):
+            project_config, error = setups.read_json(path)
+            if error:
+                raise ValueError(error)
+    if docs is None:
+        docs = team.snapshot(area)[0] if personal else team.empty_docs()
+    item = refusal = None
+    if exception and role == "executor":
+        rid, stated = exception
+        item, item_scope = team.exception(docs, rid) if personal else (None, None)
+        if not personal:
+            refusal = f"Правило команды {rid}: папка вне подключенных областей"
+        elif not item:
+            refusal = f"Правило команды {rid}: такого правила нет, выбор остановлен"
+        elif stated and stated != item["level"]:
+            refusal = (f"Правило команды {rid}: сложность {team.LEVELS[stated]} в спеке, "
+                       f"а правило для {team.LEVELS[item['level']]}")
+        else:
+            level = item["level"]
+    weight = team.WEIGHTS.get(level) if role == "executor" else None
+    key = level if role == "executor" else role
+    cfg, warnings = setups.resolve(str(folder), role, programs, weight=weight, common_role=common_role)
+    if refusal:
+        return cfg, None, [refusal], warnings, [], {
+            "legacy": None, "rule": None, "matched": None, "scope": "legacy", "source": "Настройки роли",
+            "planned": None, "actual": None, "reasons": [refusal], "fallback": None, "compact": None, "pool": None,
+            "strategy": None, "queue": [], "exception": {"id": exception[0], "level": None, "otherwise": None,
+                                                          "used": None}}
+    if item:
+        rule, scope, matched = item["rule"], item_scope, team.EXCEPTIONS
+        tally = team.tally_key(scope, area, f"{team.EXCEPTIONS}/{item['id']}")
+    else:
+        rule, scope, matched = team.effective(docs, key, category)
+        tally = team.tally_key(scope, area, matched)
+    strategy = team.routing(docs)[0] if key in team.QUEUES else "priority"
+    pools = team.pools(docs, area)
+    strict = bool(rule or override or (enforce and explicit))
+    if enforce and every_login and facts is None:
+        facts = {}
+    chosen, why, w, rows = pick(folder, spec, cfg, programs, None if strict else explicit, skip,
+                                dry=dry or strict, every_login=every_login or strict, avoid=avoid,
+                                weight=weight, inventory=strict, facts=facts, pools=pools, launch=launch,
+                                balance=strict and strategy == "balance" and not (explicit or override))
+    warnings += w
+    notes = []
+    actual = None
+    target = None
+    compact = None
+    info = {"strategy": None, "queue": []}
+    catalogues = (facts or {}).get("catalogues")
+    if strict:
+        if catalogues is None:
+            stored = model_catalog.additions_for(project_config, model_catalog.read_store())
+            catalogues = {r["program"]: team.catalog(r["program"], programs[r["program"]], stored) for r in rows}
+        manual_profile = explicit or (override or {}).get("profile")
+        pinned = rule
+        if model and rule and not explicit:
+            raise ValueError("для разовой модели укажите конкретный профиль --program")
+        if explicit and not override:
+            row = next((r for r in rows if r["program"] == explicit), None)
+            if not row:
+                fail(2, setups.admit(explicit, cfg, programs) or f"{explicit}: вне допущенного пула проекта")
+            provider = team.provider(row)
+            matching = [{**{k: v for k, v in t.items() if k != "profiles"}, "profile": explicit}
+                        for _, t in (team.queue(rule) if rule else [])
+                        if t["provider"] == provider and team.allows(t, explicit)]
+            if matching and not model:
+                pinned = {"primary": matching[0], "fallback": matching[1] if len(matching) > 1 else None,
+                          "extra": matching[2:]}
+            else:
+                override = {**(matching[0] if matching else {}), "provider": provider, "profile": explicit}
+                if model:
+                    override["model"] = model
+            if row["kind"] == kinds.BASIC.name and (provider != "grok" or key not in team.LEVELS):
+                fail(2, "в назначениях команды из дополнительных программ доступен только Grok для исполнителя")
+        chosen, target, notes = team.route(pinned, rows, catalogues, manual_profile, override,
+                                          cfg if rule or override and not explicit else None, pools, launch,
+                                          strategy, tally, info)
+        why = [*notes, *setups.table(rows, chosen, time.time())]
+        if item and not chosen and not explicit and not override:
+            if item["otherwise"] == "default":
+                cfg, chosen, why, w, rows, result = decision(
+                    folder, spec, role, level, category, programs, None, skip, dry=dry, every_login=every_login,
+                    avoid=avoid, docs=docs, model=model, enforce=enforce, facts=facts, common_role=common_role,
+                    launch=launch, area=area)
+                notes = [n for n in notes if n != team.ASK] + [
+                    f"Правило команды {item['id']}: очередь исчерпана, беру обычную"]
+                result["reasons"] = [*notes, *result["reasons"]]
+                result["exception"] = {"id": item["id"], "level": item["level"], "otherwise": "default",
+                                       "used": "default"}
+                return cfg, chosen, [*notes, *why], w, rows, result
+            if rule["fallback"] is not None:
+                notes.append(f"Правило команды {item['id']}: очередь исчерпана, спросить")
+                why.insert(len(notes) - 1, notes[-1])
+    if chosen:
+        row = next(r for r in rows if r["program"] == chosen)
+        provider = team.provider(row)
+        settings = dict(cfg.get(provider) or {})
+        if target and "model" in target:
+            settings.pop("effort", None)
+        settings.update({k: target[k] for k in ("model", "effort") if target and k in target})
+        if model and not strict and row["kind"] != kinds.BASIC.name:
+            settings["model"] = model
+        cfg[provider] = settings
+        if role == "executor" and provider == "claude":
+            window, compact_scope = team.compact(docs, chosen)
+            if compact_scope:
+                settings["autocompact"] = window
+            elif settings.get("autocompact"):
+                compact_scope = "legacy"
+            compact = team.compact_forecast(chosen, programs[chosen], settings, compact_scope)
+            compact.update(team.source(area, compact["scope"]))
+        actual = {"provider": provider, "profile": chosen,
+                  **{k: settings[k] for k in ("model", "effort") if settings.get(k)}}
+        if not strict and actual.get("model"):
+            if catalogues is None:
+                stored = model_catalog.additions_for(project_config, model_catalog.read_store())
+                catalogues = {chosen: team.catalog(chosen, programs[chosen], stored)}
+            if actual["model"] not in catalogues.get(chosen, {}):
+                notes.append(f"{chosen}: доступность назначенной модели локально не подтверждена")
+        if row.get("data_at") and time.time() - row["data_at"] > 1800:
+            notes.append(f"{chosen}: данные об остатке устарели")
+        if row.get("left") is None:
+            notes.append(f"{chosen}: остаток неизвестен")
+    elif not notes:
+        notes = [r["program"] + ": " + str(r["out"] or r.get("avoid")) for r in rows] or ["Нет допущенных профилей"]
+    pref = cfg.get("prefer")
+    preferred = next((r for r in rows if r["program"] == pref), None)
+    if weight:
+        order = setups.executor_order(cfg, weight, [])
+        if preferred and team.provider(preferred) not in order:
+            preferred = None
+    else:
+        order = []
+    available = {team.provider(r) for r in rows}
+    groups = [g for g in order if g in available]
+    primary = team.provider(preferred) if preferred else next(iter(groups), None)
+
+    def configured(provider):
+        if not provider:
+            return None
+        return {"provider": provider,
+                **{k: v for k, v in (cfg.get(provider) or {}).items() if k in ("model", "effort")}}
+
+    legacy = configured(primary)
+    if preferred:
+        legacy["profile"] = pref
+    fallback = configured(next((g for g in groups if g != primary), None))
+    if not strict and preferred and chosen != pref:
+        notes.insert(0, f"{pref}: {preferred.get('out') or preferred.get('avoid') or 'вне текущего выбора'}")
+    elif not strict and actual and primary and actual["provider"] != primary:
+        notes = [f"{r['program']}: {r['out']}" for r in rows if team.provider(r) == primary and r["out"]] + notes
+    origin = team.source(area, scope)
+    result = {"legacy": legacy, "rule": rule, "matched": matched, **origin,
+              "source": team.SOURCES[origin["scope"]],
+              "planned": rule["primary"] if rule else legacy, "actual": actual, "reasons": notes,
+              "fallback": rule["fallback"] if rule else fallback, "compact": compact,
+              "pool": {"provider": actual["provider"], "strategy": pools[actual["provider"]]["strategy"],
+                       **team.source(area, pools[actual["provider"]]["scope"])}
+              if actual and actual["provider"] in pools else None,
+              **info}
+    if item:
+        result["exception"] = {"id": item["id"], "level": item["level"], "otherwise": item["otherwise"],
+                               "used": "rule" if chosen else "ask" if item["otherwise"] == "ask" else None}
+    return cfg, chosen, why, warnings, rows, result
+
+
+def outside(prefer: str, programs: dict, keys: list[str], cfg: dict) -> str | None:
+    """Why the setting's account is not in this project's pool for the role, or None."""
+    if not (programs.get(prefer) or {}).get("run"):
+        return "его нет в реестре Herdr"
+    if prefer in keys:
+        return None
+    refused = setups.admit(prefer, cfg, programs)
+    if refused:
+        return refused
+    if "allow" in cfg:
+        return "не отмечен в этом проекте"
+    return f"вне пула роли ({', '.join(cfg.get('pool') or [])})"
+
+
+def candidates(rows: list[dict], chosen: str | None, prefer: str | None = None) -> list[dict]:
+    """The choice for a person: chosen first, then the rest that fit in the order chain would take them,
+    then those that fit but chain does not take itself (avoid), then the rest.
+
+    Programs of a kind chain can't run are not accounts and are left out."""
+    rows = [r for r in rows if r["kind"]]
+    rest = [r for r in rows if r["program"] != chosen]
+    fit = sorted((r for r in rest if not r["out"] and not r.get("avoid")),
+                 key=lambda r: (r["own"], r["left"] is None, -(r["left"] or 0)))
+    avoided = [r for r in rest if not r["out"] and r.get("avoid")]
+    ordered = [r for r in rows if r["program"] == chosen] + fit + avoided + [r for r in rest if r["out"]]
+    return [{k: r[k] for k in ("program", "kind", "out", "left", "usage", "data_at", "own")}
+            | {"avoid": r.get("avoid"), "chosen": r["program"] == chosen, "prefer": r["program"] == prefer}
+            for r in ordered]
+
+
+def wait_start(terminal: str, kind: kinds.Kind, limit_s: float) -> dict:
+    """Watch the new terminal until the agent works or shows why it can't; a failed start is closed.
+
+    block: what kind of screen stopped it ("доверие", "вход", "auto", "mcp", "диалог") or None."""
+    deadline = time.time() + limit_s
+    result = {"ok": False, "reason": f"агент не появился за {int(limit_s)} с", "close": True, "screen": "",
+              "block": None}
+    term, menu_since = None, None
+    while time.time() < deadline:
+        term, err = herdr.hc_get(terminal)
+        if term is None:
+            if err == "not_found":
+                return {**result, "reason": "терминал пропал при старте", "close": False}
+            time.sleep(0.5)
+            continue
+        if term.get("state") == "finished":
+            return {**result, "reason": f"терминал завершился при старте (код {term.get('exit_code')})",
+                    "screen": kinds.screen_tail(herdr.hc_read(terminal, 40)), "close": True}
+        status = herdr.status_of(term.get("status"))
+        screen = herdr.hc_read(terminal)
+        result["screen"] = kinds.screen_tail(screen)
+        if status.get("state") == "blocked" and status.get("kind") == "auth":
+            return {**result, "reason": f"разлогинен: {status.get('msg')}", "close": True, "block": "вход"}
+        block = kind.start_block(screen)
+        if block:
+            return {**result, "reason": block[1], "close": True, "block": block[0]}
+        if status.get("state") in ("working", "blocked") or (term.get("turn") or 0) > 0:
+            note = f"ждет ответа при старте: {status.get('kind') or 'диалог'} {status.get('msg') or ''}".strip() \
+                if status.get("state") == "blocked" else ""
+            return {**result, "ok": True, "reason": note, "status": status.get("state"), "term": term,
+                    "auto": kind.auto_on(screen)}
+        # Herdr gets no status from an agent stuck on a dialog it doesn't know (MCP servers of a project, 11.12).
+        menu = kinds.start_dialog(screen)
+        menu_since = (menu_since or time.time()) if menu else None
+        if menu and time.time() - menu_since >= DIALOG_S:
+            return {**result, "reason": f"диалог при старте, ответить на него может только пользователь: {menu}",
+                    "close": True, "block": "диалог"}
+        time.sleep(0.5)
+    # An agent that runs but never reports a status is started all the same.
+    if term and kinds.kind_of_terminal(term) is kind:
+        return {**result, "ok": True, "reason": f"агент не сообщил статус за {int(limit_s)} с", "status": None,
+                "term": term, "auto": kind.auto_on(herdr.hc_read(terminal))}
+    return result
+
+
+def basic_start(terminal: str, program: str, entry: dict, desc: dict, paste: str | None, limit_s: float) -> dict:
+    """The start of a basic agent: its command runs (not the login shell), the screen settles, the message is pasted
+    if it was not in the command; then its status if it reports one, else the start counts unconfirmed."""
+    deadline = time.time() + limit_s
+    result = {"ok": False, "reason": "", "close": True, "screen": "", "block": None}
+
+    def ended(term, err) -> dict | None:
+        if term is None and err == "not_found":
+            return {**result, "reason": "терминал пропал при старте", "close": False}
+        if term and term.get("state") == "finished":
+            return {**result, "reason": f"команда агента завершилась при старте (код {term.get('exit_code')})",
+                    "screen": kinds.screen_tail(herdr.hc_read(terminal, 40))}
+        return None
+
+    term = None
+    while True:
+        term, err = herdr.hc_get(terminal)
+        gone = ended(term, err)
+        if gone:
+            return gone
+        if term and kinds.basic_alive(term, program, entry):
+            break
+        if time.time() >= deadline:
+            fg = ((term or {}).get("foreground") or {}).get("argv") or ["?"]
+            return {**result, "reason": f"команда агента не появилась за {int(limit_s)} с: в терминале "
+                                        f"{os.path.basename(fg[0])}", "screen": kinds.screen_tail(herdr.hc_read(terminal))}
+        time.sleep(0.5)
+    # A TUI pasted into before it draws loses the text; a menu that stays waits for a key nobody presses.
+    last, since, menu = None, time.time(), None
+    settle_until = min(deadline, time.time() + BASIC_SETTLE_MAX_S)
+    while time.time() < settle_until:
+        screen = herdr.hc_read(terminal)
+        result["screen"] = kinds.screen_tail(screen)
+        menu = kinds.start_dialog(screen)
+        if screen != last:
+            last, since = screen, time.time()
+        elif screen.strip() and time.time() - since >= (DIALOG_S if menu else BASIC_SETTLE_S):
+            break
+        time.sleep(0.3)
+    if menu:
+        return {**result, "reason": f"диалог при старте, ответить на него может только пользователь: {menu}",
+                "block": "диалог"}
+
+    def holds() -> tuple[dict | None, dict | None]:
+        term, err = herdr.hc_get(terminal)
+        gone = ended(term, err)
+        if gone:
+            return None, gone
+        if not term or not kinds.basic_alive(term, program, entry):
+            fg = os.path.basename((((term or {}).get("foreground") or {}).get("argv") or ["?"])[0])
+            return None, {**result, "reason": f"команда агента не держится: в терминале уже {fg}"}
+        return term, None
+
+    # Checked before the paste too: an agent that quit in the meantime leaves a shell to type into.
+    term, failed = holds()
+    if failed:
+        return failed
+    if paste:
+        _, err = herdr.hc_json("send", terminal, paste, timeout=120)
+        if err:
+            return {**result, "reason": f"hc send первого сообщения не дошел: {err}"}
+        term, failed = holds()
+        if failed:
+            return failed
+    unconfirmed = "старт не подтвержден: агент не сообщает статус"
+    if not desc.get("status"):
+        return {**result, "ok": True, "reason": unconfirmed, "status": None, "term": term, "auto": None}
+    while time.time() < deadline:
+        status = herdr.status_of(term.get("status"))
+        if status.get("state") in ("working", "blocked") or (term.get("turn") or 0) > 0:
+            note = f"ждет ответа при старте: {status.get('kind') or 'диалог'} {status.get('msg') or ''}".strip() \
+                if status.get("state") == "blocked" else ""
+            return {**result, "ok": True, "reason": note, "status": status.get("state"), "term": term, "auto": None}
+        time.sleep(0.5)
+        term, err = herdr.hc_get(terminal)
+        gone = ended(term, err)
+        if gone:
+            return gone
+        term = term or {}
+    return {**result, "ok": True, "reason": f"{unconfirmed} за {int(limit_s)} с, хотя описан как сообщающий",
+            "status": None, "term": term, "auto": None}
+
+
+def basic_note() -> str:
+    """The skill and the shared rules for an agent that has none of the user's hooks and rules of its own."""
+    skills = SKILL_DIR.parent
+    rules = [p for p in sorted(skills.parent.glob("*.md")) if p.stem.isupper() and p.stem != "README"]
+    return setups.BASIC_NOTE.format(skill=SKILL_DIR / "SKILL.md",
+                                    rules=f", общие правила - {rules[0]}" if rules else "")
+
+
+def failed_start(started: dict, program: str, kind: kinds.Kind, terminal: str | None, folder: str, waited: float,
+                 source: str) -> None:
+    state.failed_start({"program": program, "kind": kind.name, "terminal": terminal, "folder": folder,
+                        "source": source, "waited_s": round(waited, 1), "reason": started["reason"],
+                        "block": started.get("block"), "screen": started.get("screen") or ""})
+
+
+def kill(terminal: str) -> bool:
+    _, err = herdr.hc_json("kill", terminal)
+    herdr.hc_json("rm", terminal)
+    return not err
+
+
+def cmd_run(a) -> None:
+    spec = spec_path(a.spec)
+    folder = wrapper_of(spec)
+    planner = herdr.me()
+    if not planner:
+        fail(2, "запускай из терминала Herdr: нет HC_TERMINAL_ID")
+    spec_text = spec.read_text()
+    weight = setups.spec_weight(spec_text) if a.role == "executor" else None
+    weight_info = {"weight": weight} if a.role == "executor" else {}
+    handoff = None
+    if a.handoff:
+        done = len(HANDOFF_LINE.findall(spec_text))
+        if done >= MAX_HANDOFFS:
+            fail(4, f"в спеке уже {done} передачи: третья - вопрос пользователю")
+        handoff = done + 1
+    programs, warnings = herdr.registry()
+    level, category = team.task(spec_text)
+    line = team.rule_line(spec_text) if a.role == "executor" else None
+    skipped = {program: "исключен после предыдущей попытки" for program in a.exclude}
+    cfg, chosen, why, w, rows, route = decision(folder, spec, a.role, level, category, programs, a.program, skipped,
+                                                  dry=a.dry_run, model=a.model, launch=not a.dry_run, exception=line)
+    warnings += w
+    level = (route.get("exception") or {}).get("level") or level
+    if a.role == "executor" and not level:
+        why.insert(0, "вес не распознан: прежний выбор по пулу и остатку")
+    if not chosen:
+        row = next((r for r in rows if r["program"] == a.program), None) if a.program else None
+        fail(2, (f"{a.program} не годен" + (f": {row['out']}" if row and row["out"] else "")) if a.program
+             else "нет годной программы", why=why, warnings=warnings, team=route, **weight_info)
+    entry = programs[chosen]
+    kind = kinds.kind_or_basic(chosen, entry)
+    spaces = herdr.spaces()
+    space, space_why = herdr.project_space(str(folder), spaces, exact=True), "пространство проекта"
+    if not space and herdr.inside(herdr.live_folder(planner), str(folder)):
+        space, space_why = herdr.space_of_terminal(planner, spaces), "пространство планировщика: он в этом проекте"
+    if not space:
+        space = herdr.project_space(str(folder), spaces)
+    if not space:
+        space, space_why = herdr.space_of_terminal(planner, spaces), "пространства проекта нет: пространство планировщика"
+    if not space:
+        fail(2, "не нашел пространство ни проекта, ни планировщика")
+    name = free_name(base_name(spec, a.role))
+    title = task_title(spec_text) or name
+    session = kind.new_session_id()
+    message = cfg["message"].format(spec=spec, planner=planner) + (setups.HANDOFF_NOTE if a.handoff else "")
+    if kind is not kinds.BASIC:
+        message += f" Read {SKILL_DIR / 'SKILL.md'}."
+    kcfg = dict(cfg.get(kind.name) or {}) if kind is not kinds.BASIC else {}
+    if a.model and kind is not kinds.BASIC and not route["rule"]:
+        kcfg["model"] = a.model
+    if kind.name == "claude" and kcfg.get("autocompact") not in (None, 0, "", "profile") and kcfg.get("model") \
+            and not str(kcfg["model"]).startswith("claude-"):
+        warnings.append(f"автосжатие задается по полному id модели, а {kcfg['model']} - алиас: "
+                        "окно получат только модели из настроек профиля")
+    agent = [*entry["run"], *kind.mode_args(), *kind.role_args(kcfg, entry), *kind.session_args(session, title), message]
+    desc, paste, extra = None, None, {}
+    if kind is kinds.BASIC:
+        desc = setups.description(chosen, entry, cfg)
+        if desc.get("session"):
+            session = str(uuid.uuid4())
+        if a.model:
+            warnings.append("--model агенту базовой поддержки не передаю: как задать модель, в описании нет")
+        path = herdr.executable(chosen, entry)
+        if not path:
+            fail(2, f"{chosen} не установлен")
+        launch = {**entry, "run": [path, *entry["run"][1:]]}
+        agent, paste = setups.basic_command(launch, desc, message + basic_note(), session)
+        why = [*why, *setups.basic_lines(desc)]
+        if desc.get("generic"):
+            warnings.append(f"описания {chosen} нет: первое сообщение вставлю в экран, когда он перестанет меняться")
+        extra = {"message_way": desc["message"], "env": desc.get("env") or {},
+                 "description": "нет" if desc.get("generic") else desc.get("verified") or "есть, не проверено"}
+    shell = login_shell()
+    labels = {"herdr.space": space, "herdr.tab": "tb" + secrets.token_hex(16), "chain.spec": str(spec),
+              "chain.title": title, "chain.role": a.role, "chain.program": chosen, "chain.planner": planner}
+    if session:
+        labels["chain.session"] = session
+    attempt = None
+    if a.role == "executor" and not a.dry_run:
+        attempt = labels["chain.attempt"] = uuid.uuid4().hex
+    hc_args = ["run", "--bg", "--name", name, "--cwd", str(folder), "--parent", planner, "--outlive-parent"]
+    for k, v in labels.items():
+        hc_args += ["--label", f"{k}={v}"]
+    hc_args += ["--", shell, "-lic", 'exec "$@"', shell, *agent]
+    planned = {"program": chosen, "kind": kind.name, "name": name, "title": title, "session_id": session, "folder": str(folder),
+               "space": space, "space_why": space_why, "planner": planner, "role": a.role, "setup": cfg["setup"],
+               "setup_files": cfg["sources"], "argv": agent, "why": why, "warnings": warnings, **weight_info, **extra}
+    if paste:
+        planned["paste"] = paste
+    planned.update(team=route, complexity=level, category=category)
+    if handoff:
+        planned["handoff"] = f'строка в "Исполнение": - Передача {handoff}: <прошлая программа> -> {chosen}, <событие>'
+    if a.dry_run:
+        out({"dry_run": True, **planned})
+        return
+    stats = None
+    if attempt:
+        stats = attempts.optional(attempts.assignment, folder, spec, chosen, entry, route=route,
+                                  manual=bool(a.program), preferred=chosen == cfg.get("prefer"),
+                                  handoff=a.handoff, complexity=level, category=category)
+    made, err = herdr.hc_json(*hc_args)
+    terminal = (made or {}).get("address")
+    recorded = attempts.optional(attempts.record, attempt, stats, terminal, failed=not terminal)
+    if not terminal:
+        fail(5, f"hc run не открыл терминал: {err}", **planned)
+    t0 = time.time()
+    if desc is not None:
+        started = basic_start(terminal, chosen, entry, desc, paste, a.start_wait)
+    else:
+        started = wait_start(terminal, kind, a.start_wait)
+    if not started["ok"]:
+        if recorded:
+            attempts.optional(attempts.start_failure, attempt)
+        failed_start(started, chosen, kind, terminal, str(folder), time.time() - t0, f"запуск {a.role}")
+        closed = kill(terminal) if started["close"] else False
+        fail(3, started["reason"], terminal=terminal, closed=closed, screen=started["screen"], **planned)
+    team.settle(True)
+    if recorded:
+        planned.update(attempts.reminder(terminal))
+    if started["reason"]:
+        planned["warnings"].append(started["reason"])
+    term = started["term"]
+    if not session:
+        session = kind.session_of(term)
+        if session:
+            herdr.hc_json("label", terminal, f"chain.session={session}")
+    path = kind.transcript_path(entry, session, term)
+    out({"terminal": terminal, **planned, "session_id": session, "transcript": str(path) if path else None,
+         "status": started.get("status"), "parent": term.get("parent"), "auto_mode_on_screen": started.get("auto")})
+
+
+def cmd_take(a) -> None:
+    spec = spec_path(a.spec)
+    folder = wrapper_of(spec)
+    planner = herdr.me()
+    if not planner:
+        fail(2, "бери из терминала Herdr: нет HC_TERMINAL_ID")
+    term, err = herdr.hc_get(a.terminal)
+    if not term or term.get("state") != "live":
+        fail(2, f"терминала {a.terminal} нет или он завершен: {err or term.get('state')}")
+    terminal = term["address"]
+    if terminal == planner:
+        fail(2, "это терминал самого планировщика")
+    programs, warnings = herdr.registry()
+    kind = kinds.kind_of_terminal(term)
+    basic = None if kind else kinds.basic_program_of_terminal(term, programs)
+    if not kind and not basic:
+        fail(2, f"в {terminal} не узнал программу агента: ни полный вид, ни программа реестра Herdr "
+                "(метка chain.program, команда, статус)")
+    kind = kind or kinds.BASIC
+    cfg, w = setups.resolve(str(folder), a.role, programs)
+    warnings += w
+    # The gate is the spec's project, not the folder the tab happens to sit in.
+    refused = setups.admit(basic, cfg, programs) if basic else None
+    if refused:
+        fail(2, refused, terminal=terminal, warnings=warnings)
+    st = herdr.status_of(term.get("status")).get("state")
+    if basic and not kinds.basic_alive(term, basic, programs[basic]):
+        fg = (term.get("foreground") or {}).get("argv") or ["?"]
+        fail(2, f"в {terminal} метка {basic}, а команда агента не идет: там {os.path.basename(fg[0])}. Не шлю",
+             terminal=terminal, warnings=warnings)
+    if basic and not st:
+        fail(2, f"{basic} в {terminal} не сообщает статус: свободен он или занят, не понять, а текст посреди хода "
+                f"собьет его. Не шлю: открой агента через chain run --program {basic}", terminal=terminal,
+             warnings=warnings)
+    if st not in ("idle", "done"):
+        fail(2, f"агент в {terminal} не idle и не done, а {st or 'без статуса'}: не шлю")
+    session = kind.session_of(term)
+    path = kind.transcript_path(None, session, term)
+    program = basic or events.program_of(term, kind, programs, path)
+    keys, w = setups.admitted(cfg, programs)
+    if program and program not in keys:
+        warnings.append(f"{program} вне пула роли: беру, раз выбран пользователем")
+    if basic and a.role == "executor":
+        weight = setups.spec_weight(spec.read_text())
+        if weight and basic not in setups.executor_order(cfg, weight, warnings):
+            warnings.append(f"{basic} вне стратегии для веса {weight}: явное назначение")
+    if not program:
+        warnings.append("не узнал программу агента: при лимите не смогу отметить ее исчерпанной")
+    screen = herdr.hc_read(terminal)
+    if kind.auto_on(screen) is False:
+        warnings.append("агент не в режиме auto: встанет на разрешениях, их подтверждает пользователь")
+    message = cfg["message"].format(spec=spec, planner=planner) + (basic_note() if basic else "")
+    stats = None
+    if a.role == "executor":
+        stats = attempts.optional(attempts.assignment, folder, spec, program, programs.get(program))
+    # hc send waits up to a minute for text the user is typing there.
+    sent, err = herdr.hc_json("send", terminal, message, timeout=120)
+    if err:
+        fail(3, f"hc send не дошел: {err}", terminal=terminal, warnings=warnings)
+    labels = [f"chain.spec={spec}", f"chain.role={a.role}", f"chain.planner={planner}", "chain.taken=1"]
+    if program:
+        labels.append(f"chain.program={program}")
+    if session:
+        labels.append(f"chain.session={session}")
+    recorded = False
+    if a.role == "executor":
+        attempt = uuid.uuid4().hex
+        labels.append("chain.attempt=" + attempt)
+        recorded = attempts.optional(attempts.record, attempt, stats, terminal)
+    _, label_error = herdr.hc_json("label", terminal, *labels)
+    if label_error:
+        warnings.append("не удалось привязать задание к терминалу")
+    out({"terminal": terminal, "program": program, "kind": kind.name, "session_id": session,
+         "transcript": str(path) if path else None, "planner": planner, "role": a.role, "sent": sent,
+         "warnings": warnings, "parent": term.get("parent"),
+         **(attempts.reminder(terminal) if recorded and not label_error else {}),
+         "follow": f"нет parent: заметок hc не будет, жди chain wait {terminal}",
+         **({"why": setups.basic_lines(setups.description(basic, programs[basic], cfg))} if basic else {})})
+
+
+def show_status(terminal: str, programs: dict, base_turn: int | None, stuck_s: float | None, as_json: bool) -> str:
+    s, info = events.gather(terminal, programs, base_turn, stuck_s)
+    event, detail = events.decide(s)
+    written = events.record(event, s, info)
+    if as_json:
+        out({"event": event, "detail": detail, "exhausted": written,
+             **{k: v for k, v in info.items() if k not in ("entry", "labels")}})
+        return event
+    print(f"{event}: {info.get('terminal', terminal)} - {detail}")
+    if written:
+        print(written)
+    if info.get("kind"):
+        print(f"программа {info.get('program') or '?'} ({info['kind']}), сессия {info.get('session') or '?'}, "
+              f"ход {info.get('turn')}")
+        print(f"транскрипт {info['transcript']}" if info.get("transcript") else "транскрипта нет: событие по экрану")
+    # The transcript already said what happened; the screen is for when it couldn't.
+    if info.get("screen") and (not info.get("transcript") or event in ("разлогинен", "ошибка") or "экран" in detail
+                               or herdr.status_of(s.get("status")).get("state") == "blocked"):
+        print("--- экран ---")
+        print(info["screen"])
+    return event
+
+
+def stuck_of(a) -> float | None:
+    """--stuck in seconds; without it each kind of agent keeps its own default."""
+    return a.stuck * 60 if a.stuck else None
+
+
+def cmd_status(a) -> None:
+    programs, _ = herdr.registry()
+    show_status(a.terminal, programs, a.turn, stuck_of(a), a.json)
+
+
+def my_agents() -> list[str]:
+    me = herdr.me()
+    data, _ = herdr.hc_json("ls", "--all", "--label", f"chain.planner={me}") if me else (None, "")
+    items = data.get("terminals") if isinstance(data, dict) else data
+    return [t["address"] for t in items or [] if t.get("address")]
+
+
+def moved(base: dict, term: dict | None) -> bool:
+    """An adopted agent (not a child: hc sends no news of it) finished a turn, stopped or blocked."""
+    if not term or term.get("state") != "live":
+        return True
+    st = herdr.status_of(term.get("status")).get("state")
+    return (term.get("turn") or 0) != base["turn"] or (st != base["state"] and st in ("blocked", "error", "idle", "done"))
+
+
+def heard(res: dict) -> None:
+    """A message from an agent: it is in the input already; an agent that writes is not silent."""
+    sender = str(res.get("from") or "")
+    if sender.split():
+        state.quiet_reset(sender.split()[0])
+    print(f"сообщение от {sender}: оно уже в твоем вводе")
+
+
+def cmd_wait(a) -> None:
+    programs, _ = herdr.registry()
+    if herdr.me():
+        t, _ = herdr.hc_get(herdr.me())
+        to = ((t or {}).get("labels") or {}).get("chain.handed_to")
+        if to:
+            print(f"передан: координатор теперь {to}. Ничего больше не делай, скажи пользователю, кому передал")
+            return
+    if not a.no_limit and herdr.me():
+        lim = limit_check(limit_folder(None, t or {}), terminal_role(t or {}), programs)
+        if lim["decision"] in ("передать", "весь пул за порогом", "спросить"):
+            print(f"порог: {lim['decision']} - {lim['why']}")
+            return
+        if lim["decision"] == "ждать сброса":
+            print(f"порог: ждать сброса - {lim['why']}")
+    timeout = str(int(a.timeout * 60))
+    hc_timeout = a.timeout * 60 + 60
+    if a.terminal:
+        res, err = herdr.hc_json("wait", a.terminal, "--timeout", timeout, timeout=hc_timeout)
+        if res and res.get("reason") == "message":
+            heard(res)
+            return
+        show_status(a.terminal, programs, None, stuck_of(a), False)
+        return
+    me = herdr.me()
+    mine = my_agents()
+    adopted = {}
+    for t in mine:
+        term, _ = herdr.hc_get(t)
+        if term and term.get("state") == "live" and term.get("parent") != me:
+            adopted[t] = {"turn": term.get("turn") or 0, "state": herdr.status_of(term.get("status")).get("state")}
+    deadline = time.time() + a.timeout * 60
+    reason = "timeout"
+    while True:
+        left = deadline - time.time()
+        if left <= 0:
+            break
+        # Adopted agents send no news: check them every half minute.
+        part = min(30.0, left) if adopted else left
+        started = time.time()
+        res, err = herdr.hc_json("wait", "--children", "any", "--timeout",
+                                 str(max(1, int(part))) if adopted else timeout, timeout=part + 60)
+        if res is None:
+            fail(5, f"hc wait не ответил: {err}")
+        reason = res.get("reason")
+        if reason == "message":
+            heard(res)
+            return
+        # Other children of the planner (its own servers and scripts) are not chain's business.
+        ended = [c["terminal"] for c in res.get("children") or [] if c.get("ended") and c.get("terminal") in mine]
+        ended += [t for t, base in adopted.items() if moved(base, herdr.hc_get(t)[0])]
+        if ended:
+            for terminal in ended:
+                show_status(terminal, programs, None, stuck_of(a), False)
+                print()
+            return
+        if not adopted:
+            break
+        if time.time() - started < 1:
+            time.sleep(min(part, max(0.0, deadline - time.time())))
+    print(f"hc wait: {reason}, проверяю своих агентов")
+    for terminal in mine:
+        show_status(terminal, programs, None, stuck_of(a), False)
+        print()
+
+
+def execution_folders(spec: Path, folder: Path) -> list[Path]:
+    """Existing folders named in the spec's "Код:" lines and "Исполнение" section, relative ones from the wrapper."""
+    try:
+        text = spec.read_text()
+    except OSError:
+        return []
+    m = re.search(r"^## Исполнение\s*$(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+    parts = [m.group(1) if m else ""] + re.findall(r"^Код:(.*)$", text, re.MULTILINE)
+    found = []
+    for part in parts:
+        for token in re.findall(r"`([^`\n]+)`", part) + part.replace("`", " ").split():
+            token = token.strip().rstrip(".,;:)'\"").lstrip("('\"")
+            if not token or token in (".", "/", "~"):
+                continue
+            path = kinds.expand(token) if token.startswith("~") else Path(token) if token.startswith("/") else folder / token
+            if path.is_dir() and path.resolve() not in found:
+                found.append(path.resolve())
+    return found
+
+
+def changed_before(file: Path, code: str, started: float | None) -> bool:
+    """True only when the change surely predates `started`; any doubt keeps it the agent's."""
+    if started is None or any(c in code for c in "DRC"):
+        return False
+    try:
+        st = file.lstat()
+    except OSError:
+        return False
+    # ctime too: mv and cp -p keep an old mtime, but a rename or a new inode gets a fresh ctime.
+    return not stat.S_ISDIR(st.st_mode) and max(st.st_mtime, st.st_ctime) < started
+
+
+def uncommitted(paths: list[Path], started: float | None
+                ) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, str]]:
+    """Uncommitted files by repository: (ones that may be the agent's, ones changed before it started,
+    repositories git status could not read)."""
+    held, foreign, broken, seen = {}, {}, {}, set()
+    for path in paths:
+        rc, top, _ = herdr.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"])
+        top = top.strip()
+        if rc != 0 or top in seen:
+            continue
+        seen.add(top)
+        rc, status, err = herdr.run(["git", "-C", top, "status", "--porcelain", "-z", "--untracked-files=all"])
+        if rc != 0:
+            broken[top] = (err or status or f"код {rc}").strip()[:300]
+            continue
+        items = iter(status.split("\0"))
+        for item in items:
+            if not item:
+                continue
+            code, name = item[:2], item[3:]
+            if "R" in code or "C" in code:
+                next(items, None)
+            side = foreign if changed_before(Path(top) / name, code, started) else held
+            side.setdefault(top, []).append(name)
+    return held, foreign, broken
+
+
+def listed(files: dict[str, list[str]], limit: int = 20) -> dict[str, list[str]]:
+    return {top: names[:limit] + ([f"... еще {len(names) - limit}"] if len(names) > limit else [])
+            for top, names in files.items()}
+
+
+def cmd_stats(a):
+    try:
+        data = attempts.report(a.days, a.cwd)
+    except (sqlite3.Error, KeyError, TypeError) as e:
+        fail(2, f"не удалось прочитать статистику: {e}")
+    if a.json:
+        out(data)
+    else:
+        attempts.display(data)
+
+
+def cmd_outcome(a):
+    term, err = herdr.hc_get(a.terminal)
+    if not term:
+        fail(2, f"нет терминала: {err}")
+    labels = term.get("labels") or {}
+    planner = labels.get("chain.planner") or term.get("parent")
+    if not planner or planner != herdr.me() or labels.get("chain.role") != "executor":
+        fail(2, "только планировщик своего исполнителя может отметить итог")
+    try:
+        out(attempts.finish(term, a.outcome))
+    except (OSError, sqlite3.Error) as e:
+        fail(2, f"не удалось записать итог: {e}")
+
+
+def cmd_close(a) -> None:
+    me = herdr.me()
+    term, err = herdr.hc_get(a.terminal)
+    if term is None:
+        fail(2, f"терминала {a.terminal} нет: {err}")
+    terminal = term["address"]
+    labels = term.get("labels") or {}
+    if labels.get("chain.taken"):
+        fail(2, "это взятая вкладка пользователя: не закрываю, скажи, что она свободна")
+    handed = bool(me) and labels.get("chain.handed_to") == me and labels.get("chain.role") == "coordinator"
+    if handed and (term.get("turn") or 0) > int(labels.get("chain.handed_turn") or 0) + 1:
+        fail(2, "со старым координатором говорили после передачи: он нужен пользователю, не закрываю")
+    if not me or not (term.get("parent") == me or labels.get("chain.planner") == me or handed):
+        fail(2, f"терминал не свой: parent {term.get('parent') or 'нет'}, планировщик "
+                f"{labels.get('chain.planner') or 'нет'}, а ты {me or '?'}")
+    status = herdr.status_of(term.get("status"))
+    st = status.get("state")
+    # The old coordinator may stand on its limit screen: closing it presses nothing there.
+    if handed and term.get("state") == "live" and st not in ("idle", "done"):
+        programs, _ = herdr.registry()
+        if events.decide(events.gather(terminal, programs)[0])[0] in events.OUT_EVENTS:
+            st = "done"
+    basic = None if kinds.kind_of_terminal(term) else kinds.basic_program_of_terminal(term, herdr.registry()[0])
+    if basic and term.get("state") == "live" and not st:
+        if not a.accepted:
+            fail(2, f"{basic} не сообщает статус: тихий экран и чистый git не значат, что он закончил. Закрою с "
+                    "--accepted, когда работа принята")
+        st = "done"
+    if term.get("state") == "live" and st not in ("idle", "done"):
+        if kinds.STILL_RUNNING.match(status.get("msg") or ""):
+            fail(2, f"у агента идут фоновые задачи ({status.get('msg')}): закрытие их оборвет, не закрываю")
+        fail(2, f"агент не idle и не done, а {st or 'без статуса'}: не закрываю")
+    spec = Path(labels["chain.spec"]) if labels.get("chain.spec") else None
+    folders = execution_folders(spec, wrapper_of(spec)) if spec and spec.is_file() else []
+    live = (term.get("foreground") or {}).get("cwd")
+    if live:
+        folders.append(Path(live))
+    made = term.get("created_ms")
+    dirty, foreign, broken = uncommitted(folders, made / 1000 if isinstance(made, (int, float)) and made > 0 else None)
+    if broken:
+        fail(2, "git status не прочитал папку: чисто ли там, не знаю, не закрываю", broken=broken,
+             checked=[str(p) for p in folders])
+    if dirty:
+        fail(2, "есть незакоммиченное, которое могло остаться от агента: не закрываю", dirty=listed(dirty),
+             foreign=listed(foreign), checked=[str(p) for p in folders])
+    kind = kinds.kind_of_terminal(term)
+    session = labels.get("chain.session") or (kind.session_of(term) if kind and term.get("state") == "live" else None)
+    program = labels.get("chain.program")
+    closed = kill(terminal)
+    if (closed and a.accepted and labels.get("chain.role") == "executor" and labels.get("chain.attempt")
+            and (labels.get("chain.planner") or term.get("parent")) == me):
+        attempts.optional(attempts.finish, term, "accepted")
+    out({"closed": closed, "terminal": terminal, "program": program, "session_id": session,
+         "checked": [str(p) for p in folders], "foreign": listed(foreign),
+         "resume": f"cd {term.get('cwd')} && {program} --resume {session}" if session and kind and kind.name == "claude"
+         else None})
+
+
+def cmd_agents(a) -> None:
+    folder = Path(os.path.realpath(a.folder))
+    programs, warnings = herdr.registry()
+    cfg, w = setups.resolve(str(folder), a.role, programs)
+    chosen, why, w2, _ = pick(folder, folder, cfg, programs, None, dry=True)
+    pool = cfg.get("pool") or []
+    ignored = [p for p in pool if kinds.basic_of(p, programs.get(p))]
+    print(f"роль {a.role}, сетап {cfg['setup']}, пул {', '.join(p for p in pool if p not in ignored)}")
+    if ignored:
+        print(f"базовые в пуле не берутся, их включает своя отметка: {', '.join(ignored)}")
+    print("\n".join(why))
+    print(f"выбран: {chosen or 'нет'}")
+    if chosen and kinds.basic_of(chosen, programs[chosen]):
+        print("\n".join(setups.basic_lines(setups.description(chosen, programs[chosen], cfg))))
+    here = basic_here(cfg, programs, setups.project_of(str(folder)))
+    if here["programs"]:
+        print("базовая поддержка" + ("" if here["here"] else f" недоступна: {here['why']}") + ":")
+    for b in here["programs"]:
+        refused = setups.admit(b["program"], cfg, programs)
+        desc = setups.description(b["program"], programs[b["program"]], cfg)
+        print(f"  {refused or b['program'] + ': включен'}; "
+              + ("описания нет" if desc.get("generic") else "описание есть"))
+    for line in warnings + w + w2:
+        print(f"! {line}")
+
+
+def cmd_setup(a) -> None:
+    if a.folder == "init":
+        if setups.SHARED_FILE.exists():
+            fail(2, f"{setups.SHARED_FILE} уже есть: правь его руками")
+        setups.SHARED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        setups.SHARED_FILE.write_text(json.dumps(setups.STARTER, ensure_ascii=False, indent=1) + "\n")
+        print(f"записал {setups.SHARED_FILE}")
+        return
+    folder = Path(os.path.realpath(a.folder))
+    programs, _ = herdr.registry()
+    cfg, warnings = setups.resolve(str(folder), a.role, programs)
+    args = {}
+    for kind in kinds.KINDS:
+        entry = next((e for k, e in programs.items() if e.get("run") and kinds.kind_of(k, e) is kind), {"run": [kind.name]})
+        args[kind.name] = kind.role_args(cfg.get(kind.name) or {}, entry)
+    out({"role": cfg, "args_by_kind": args, "warnings": warnings})
+
+
+def cmd_mark(a) -> None:
+    programs, _ = herdr.registry()
+    entry = programs.get(a.program)
+    kind = kinds.kind_or_basic(a.program, entry) if entry else None
+    resets = int(time.time() + a.minutes * 60) if a.minutes else None
+    out(state.mark(a.program, kind.name if kind else None, a.limit, resets, "вручную"))
+
+
+def cmd_clear(a) -> None:
+    print("снято" if state.clear(a.program) else "отметки не было")
+
+
+# --- accounts, threshold, coordinator handoff ---
+
+def project_folder(folder: str | None) -> Path:
+    """The project of a folder: the project of its area, else its home with a workspace, else the folder itself."""
+    path = os.path.realpath(os.path.expanduser(folder or os.getcwd()))
+    try:
+        area = team.area_of(path)
+    except ValueError:
+        area = {"active": False}
+    return area["project"] if area["active"] else setups.project_of(path) or Path(path)
+
+
+def spec_home(spec: str | None) -> Path | None:
+    """The project of a launched spec, without failing: a spec could be moved or the areas changed since."""
+    if not spec or not os.path.isabs(spec) or not os.path.isfile(spec):
+        return None
+    try:
+        return team.spec_project(Path(os.path.realpath(spec)))
+    except (ValueError, OSError):
+        return None
+
+
+def terminal_role(term: dict) -> str:
+    return (term.get("labels") or {}).get("chain.role") or "coordinator"
+
+
+def limit_folder(folder: str | None, term: dict) -> Path:
+    if folder:
+        return project_folder(folder)
+    home = spec_home((term.get("labels") or {}).get("chain.spec"))
+    if home:
+        return home
+    return project_folder((term.get("foreground") or {}).get("cwd") or term.get("cwd"))
+
+
+def limit_check(folder: Path, role: str, programs: dict) -> dict:
+    cfg, warnings = setups.resolve(str(folder), role, programs)
+    now = time.time()
+    own = own_program(programs)
+    entry = programs.get(own) if own else None
+    kind = kinds.kind_of(own, entry) if entry else None
+    usage = kind.usage(entry, now) if kind else None
+    weight = level = category = line = None
+    if role == "executor" and herdr.me():
+        term, _ = herdr.hc_get(herdr.me())
+        spec = ((term or {}).get("labels") or {}).get("chain.spec")
+        if spec and spec_home(spec) == folder:
+            try:
+                text = Path(spec).read_text()
+                level, category = team.task(text)
+                line = team.rule_line(text)
+                weight = team.WEIGHTS.get(level)
+            except (OSError, UnicodeError) as e:
+                warnings.append(f"не прочитал вес из {spec}: {e}")
+    pools = {}
+    try:
+        area = team.area_of(folder)
+    except ValueError as e:
+        warnings.append(f"области: {e}")
+        area = {"active": False, "project": folder, "set": None}
+    if area["active"] or line:
+        docs = team.snapshot(area)[0] if area["active"] else team.empty_docs()
+        pools = team.pools(docs, area)
+        rule, _, _ = team.effective(docs, level if role == "executor" else role, category)
+        if (rule or line) and setups.past(usage, cfg["threshold"], now):
+            _, successor, _, w, rows, route = decision(
+                folder, folder, role, level, category, programs, skip={own: "текущий профиль"}, docs=docs,
+                exception=line, area=area)
+            result = setups.limit_decision(own, usage, cfg["threshold"],
+                                          [r for r in rows if r["program"] == successor], now)
+            if not successor and result["decision"] != "ждать сброса":
+                result["decision"] = "спросить"
+                result["why"] = ". ".join(route["reasons"])
+            return {**result, "program": own, "usage": usage, "threshold": cfg["threshold"], "role": role,
+                    "folder": str(folder), "warnings": warnings + w, "team": route}
+    keys, w = setups.admitted(cfg, programs)
+    exhausted = state.load()
+    rows = [setups.look_at(k, programs[k], str(folder), str(folder), now, exhausted, own, check_login=False,
+                           threshold=cfg["threshold"]) for k in keys]
+    if weight:
+        order = setups.executor_order(cfg, weight, warnings)
+        suitable = []
+        for row in rows:
+            if setups.rank_executor(row, weight, order) is None:
+                suitable.append(row)
+        rows = suitable
+    rows = [r for r in rows if r["kind"]]
+    def repick(fit, to):
+        return team.repick(to, fit, rows, pools)[0]
+    while True:
+        picked = setups.limit_decision(own, usage, cfg["threshold"], rows, now, cfg.get("prefer"), repick)
+        successor = picked.get("to")
+        if not successor:
+            break
+        row = next(r for r in rows if r["program"] == successor)
+        row["out"] = setups.login_problem(row, programs[successor], exhausted, now)
+        if not row["out"]:
+            break
+    return {**picked, "program": own, "usage": usage, "threshold": cfg["threshold"], "role": role,
+            "folder": str(folder), "warnings": warnings + w}
+
+
+def cmd_limit(a) -> None:
+    programs, _ = herdr.registry()
+    term, _ = herdr.hc_get(herdr.me()) if herdr.me() else (None, "")
+    res = limit_check(limit_folder(a.folder, term or {}), a.role or terminal_role(term or {}), programs)
+    if a.json:
+        out(res)
+        return
+    print(f"{res['decision']}: {res['why']}")
+
+
+def terms_of(planner: str) -> list[dict]:
+    data, _ = herdr.hc_json("ls", "--all", "--label", f"chain.planner={planner}")
+    items = data.get("terminals") if isinstance(data, dict) else data
+    return [t for t in items or [] if t.get("address")]
+
+
+def old_info(terminal: str, programs: dict) -> dict:
+    """The coordinator being replaced: program, session, transcript and folder, also when its terminal is gone."""
+    term, err = herdr.hc_get(terminal)
+    if term is None:
+        fail(2, f"терминала {terminal} нет: {err}")
+    labels = term.get("labels") or {}
+    live = term.get("state") == "live"
+    kind = kinds.kind_of_terminal(term) if live else None
+    program = labels.get("chain.program")
+    if not kind and program in programs:
+        kind = kinds.kind_of(program, programs[program])
+    session = labels.get("chain.session") or (kind.session_of(term) if kind and live else None)
+    path = kind.transcript_path(programs.get(program), session, term) if kind else None
+    if kind and not program:
+        program = events.program_of(term, kind, programs, path)
+    folder = handoff.transcript_cwd(path) or (term.get("foreground") or {}).get("cwd") or term.get("cwd")
+    # Memory goes only where Claude will look: the key of the folder the successor starts in.
+    memory = path.parent / "memory" if path and kind and kind.name == "claude" and folder \
+        and handoff.project_key(folder) == path.parent.name else None
+    return {"terminal": term.get("address") or terminal, "term": term, "labels": labels, "live": live, "kind": kind,
+            "program": program, "session": session, "transcript": path, "folder": folder, "memory": memory}
+
+
+def note_fields(info: dict) -> dict:
+    return {"old": info["terminal"], "program": info["program"] or "?", "kind": info["kind"].name if info["kind"] else "?",
+            "session": info["session"] or "?", "transcript": info["transcript"] or "не найден",
+            "folder": info["folder"] or "?", "memory": info["memory"] or "нет (не Claude или нет транскрипта)"}
+
+
+def agent_lines(planner: str) -> list[str]:
+    lines = []
+    for t in terms_of(planner):
+        term, _ = herdr.hc_get(t["address"])
+        labels = (term or {}).get("labels") or {}
+        st = "завершен" if (term or t).get("state") == "finished" else herdr.status_of((term or t).get("status")).get("state")
+        lines.append(f"- {t['address']} {t.get('name') or ''}: {labels.get('chain.role') or '?'}, "
+                     f"{labels.get('chain.program') or '?'}, {st or 'без статуса'}, спека {labels.get('chain.spec') or '?'}"
+                     + (", взят у пользователя" if labels.get("chain.taken") else ""))
+    return lines
+
+
+def window_text(w: dict | None, now: float) -> str:
+    if not kinds.live_window(w, now):
+        return "?"
+    return f"{w['used']}%" + (f" (сброс {setups.hhmm(w['resets'])})" if w.get("resets") else "")
+
+
+def account_lines(programs: dict, now: float) -> list[str]:
+    exhausted = state.load()
+    lines = []
+    for key, entry in programs.items():
+        kind = kinds.kind_of(key, entry) if entry.get("run") else None
+        if not kind:
+            continue
+        u = kind.usage(entry, now) or {}
+        mark = exhausted.get(key)
+        held = state.held(mark, now, None, usage=u, threshold=setups.THRESHOLD, program=key) \
+            if mark and mark.get("limit") != state.LOGIN else None
+        lines.append(f"- {key}: 5ч {window_text(u.get('five_hour'), now)}, неделя {window_text(u.get('seven_day'), now)}, "
+                     f"{setups.age(u.get('at'), now)}" + (f", {state.why_out(mark, held)}" if held else ""))
+    return lines
+
+
+def cmd_note(a) -> None:
+    programs, _ = herdr.registry()
+    old = a.from_ or herdr.me()
+    if not old:
+        fail(2, "нет HC_TERMINAL_ID и не назван --from")
+    info = old_info(old, programs)
+    now = time.time()
+    project = project_folder(info["folder"])
+    text = handoff.draft(note_fields(info), agent_lines(info["terminal"]), account_lines(programs, now))
+    print(handoff.write_note(handoff.note_path(project, now), text))
+
+
+SPEND = "траты"
+# Trust and a project's MCP servers belong to the folder: a start stopped by them says nothing of the account.
+FOLDER_BLOCKS = ("доверие", "mcp")
+
+
+class Progress:
+    """What a running handoff does, for the panel: ~/.local/state/chain/handoff-<old terminal>.json."""
+
+    def __init__(self, old: str, on: bool):
+        self.path = state.progress_path(old) if on else None
+        self.data = {"old": old, "pid": os.getpid(), "started": time.time(), "steps": [], "done": False, "ok": None}
+
+    def step(self, text: str, done: bool = False, ok: bool | None = None) -> None:
+        if not self.path:
+            return
+        self.data["steps"].append({"at": time.time(), "text": text})
+        if done:
+            self.data.update(done=True, ok=ok)
+        try:
+            state.progress(self.path, self.data)
+        except OSError:
+            pass
+
+
+def button_note(info: dict, project: Path, programs: dict, now: float) -> str:
+    """Without a note from the old one: what it said last, its last note and the conversation stand in."""
+    prev = handoff.last_note(project)
+    said, tail = handoff.said_and_tail(info["transcript"])
+    text = handoff.draft(note_fields(info), agent_lines(info["terminal"]), account_lines(programs, now),
+                         said=said or "в разговоре старого его сообщений нет")
+    text += f"\n## Прошлая записка\n{prev}\n\n{prev.read_text()}\n" if prev else "\n## Прошлая записка\nнет\n"
+    return text + f"\n## Хвост разговора старого\n{tail}\n"
+
+
+def current_assignment(info):
+    result = {"provider": info["kind"].name if info["kind"] else None, "profile": info["program"]}
+    args = (info["term"].get("foreground") or {}).get("argv") or []
+    for key, value in zip(args, args[1:]):
+        if key in ("--model", "-m"):
+            result["model"] = value
+        elif key == "--effort":
+            result["effort"] = value
+        elif key in ("-c", "--config") and value.startswith("model_reasoning_effort="):
+            result["effort"] = value.partition("=")[2].strip('"')
+    for key in ("model", "effort"):
+        if info["labels"].get("chain." + key):
+            result[key] = info["labels"]["chain." + key]
+    return result
+
+
+def cmd_handoff(a) -> None:
+    began = time.time()
+    programs, warnings = herdr.registry()
+    me = herdr.me()
+    old = a.from_ or me
+    if not old:
+        fail(2, "нет HC_TERMINAL_ID и не назван --from")
+    info = old_info(old, programs)
+    old = info["terminal"]
+    if not info["folder"] or not os.path.isdir(info["folder"]):
+        fail(2, f"не узнал папку старого координатора: {info['folder']}")
+    project = project_folder(info["folder"])
+    if a.expect_project and str(project) != a.expect_project:
+        fail(2, "проект координатора изменился: откройте передачу заново")
+    prev_to = info["labels"].get("chain.handed_to")
+    if prev_to and not a.force:
+        t, _ = herdr.hc_get(prev_to)
+        if t and t.get("state") == "live":
+            fail(2, f"{old} уже передан в {prev_to}, и тот жив; передать еще раз - --force")
+    progress = Progress(old, not a.dry_run)
+    progress.step("собираю записку и выбираю аккаунт")
+    if info["kind"] and info["kind"].name == "claude" and info["transcript"] and not info["memory"]:
+        warnings.append(f"транскрипт не в папке {info['folder']}: память не копирую")
+    now = time.time()
+    event = None
+    if info["live"]:
+        s, i = events.gather(old, programs, None, events.STUCK_S)
+        event, _ = events.decide(s)
+        if not a.dry_run:
+            events.record(event, s, i)
+    if a.note:
+        note = Path(os.path.realpath(os.path.expanduser(a.note)))
+        if not note.is_file():
+            fail(2, f"нет записки {note}")
+        text = handoff.strip_memory(note.read_text())
+    else:
+        note = handoff.note_path(project, now)
+        text = None if a.dry_run else button_note(info, project, programs, now)
+    cfg, w = setups.resolve(str(project), "coordinator", programs)
+    warnings += w
+    skip = {}
+    avoid = {info["program"]: "старый координатор"} if info["program"] else {}
+    mark = state.load().get(info["program"]) if info["program"] else None
+    if mark and mark.get("limit") == SPEND and info["kind"]:
+        org = info["kind"].org(programs.get(info["program"]) or {})
+        for key, entry in programs.items():
+            kind = kinds.kind_of(key, entry) if entry.get("run") else None
+            if org and kind is info["kind"] and key != info["program"] and kind.org(entry) == org:
+                skip[key] = "та же организация, а у старого кончились траты"
+    spaces = herdr.spaces()
+    space = info["labels"].get("herdr.space") or herdr.space_of_terminal(old, spaces) \
+        or herdr.project_space(str(project), spaces)
+    if not space:
+        fail(2, "не нашел пространство старого координатора")
+    attempts, rows = [], []
+    # A named account is the person's choice: when it does not start, the handoff stops instead of taking another.
+    for _ in range(1 if a.program or a.target else MAX_HANDOFFS):
+        cfg, chosen, why, w, rows, route = decision(project, note, "coordinator", None, None, programs,
+                                                     a.program, skip, dry=a.dry_run, every_login=a.dry_run,
+                                                     avoid=avoid, override=a.target, enforce=True, launch=not a.dry_run)
+        if a.expect and route["actual"] != a.expect:
+            fail(2, "подтвержденное назначение изменилось", team=route, candidates=candidates(rows, chosen))
+        warnings += w
+        if a.dry_run and not chosen:
+            row = next((r for r in rows if r["program"] == a.program), None)
+            fail(2, f"{a.program} не годен: {row['out']}" if row else "нет годной программы для координатора",
+                 candidates=candidates(rows, None), project=str(project), current=current_assignment(info), team=route, why=why, warnings=warnings)
+        if not chosen:
+            break
+        entry = programs[chosen]
+        kind = kinds.kind_of(chosen, entry)
+        mem_dst = None
+        if info["memory"] and kind.name == "claude":
+            mem_dst = kind.config_dir(entry) / "projects" / info["transcript"].parent.name / "memory"
+            if os.path.realpath(mem_dst) == os.path.realpath(info["memory"]):
+                mem_dst = None
+        name = free_name(re.sub(r"[^a-z0-9_-]+", "-", project.name.lower()).strip("-")[:20] + "-coord")
+        session = kind.new_session_id()
+        try:
+            message = cfg["message"].format(note=note, old=old, spec=note, planner=old)
+        except (KeyError, IndexError) as e:
+            fail(2, f"в сообщении роли coordinator из сетапа неизвестное поле {e}")
+        agent = [*entry["run"], *kind.mode_args(), *kind.role_args(dict(cfg.get(kind.name) or {}), entry),
+                 *kind.session_args(session, name), message]
+        labels = {"herdr.space": space, "herdr.tab": "tb" + secrets.token_hex(16), "chain.role": "coordinator",
+                  "chain.program": chosen, "chain.handoff_from": old, "chain.note": str(note)}
+        if session:
+            labels["chain.session"] = session
+        for field in ("model", "effort"):
+            if route["actual"].get(field):
+                labels["chain." + field] = route["actual"][field]
+        planned = {"current": current_assignment(info), "program": chosen, "kind": kind.name, "name": name, "folder": info["folder"], "space": space,
+                   "team": route, "project": str(project), "note": str(note), "old": old, "old_program": info["program"], "old_event": event,
+                   "memory_from": str(info["memory"]) if mem_dst else None,
+                   "memory_to": str(mem_dst) if mem_dst else None, "why": why, "argv": agent}
+        if a.dry_run:
+            out({"dry_run": True, **planned, "candidates": candidates(rows, chosen, cfg.get("prefer")),
+                 "warnings": warnings})
+            return
+        progress.step(f"пробую {chosen}")
+        mem = handoff.copy_memory(info["memory"], mem_dst) if mem_dst else None
+        try:
+            handoff.write_note(note, text + handoff.memory_section(
+                mem, info["memory"] if kind is not info["kind"] else None))
+            hc_args = ["run", "--bg", "--no-parent", "--name", name, "--cwd", info["folder"]]
+            for k, v in labels.items():
+                hc_args += ["--label", f"{k}={v}"]
+            shell = login_shell()
+            made, err = herdr.hc_json(*hc_args, "--", shell, "-lic", 'exec "$@"', shell, *agent)
+        except BaseException:
+            if mem:
+                handoff.undo_memory(mem)
+            raise
+        terminal = (made or {}).get("address")
+        t0 = time.time()
+        if terminal:
+            progress.step(f"пробую {chosen}: терминал {terminal}, жду старта")
+        started = wait_start(terminal, kind, a.start_wait) if terminal else \
+            {"ok": False, "reason": f"hc run не открыл терминал: {err}", "close": False, "screen": "", "block": None}
+        if started["ok"] and started.get("status") != "working" and not (started["term"].get("turn") or 0) > 0:
+            # The old one stops only once the successor works: a dialog or silence at start is a failed start.
+            started = {**started, "ok": False, "close": True, "reason": started["reason"] or "не начал работу"}
+        if not started["ok"]:
+            waited = time.time() - t0
+            failed_start(started, chosen, kind, terminal, info["folder"], waited, "передача координатора")
+            if terminal and started["close"]:
+                kill(terminal)
+            if mem:
+                warnings += handoff.undo_memory(mem)
+            handoff.write_note(note, text)
+            reason = started["reason"]
+            if terminal and started.get("block") not in FOLDER_BLOCKS:
+                login = started.get("block") == "вход"
+                state.mark(chosen, kind.name, state.LOGIN if login else "старт",
+                           None if login else int(time.time()) + START_HOLD_S, reason, source="передача координатора")
+            team.settle(False)
+            skip[chosen] = f"не стартовал: {reason}"
+            attempts.append({"program": chosen, "terminal": terminal, "reason": reason, "waited_s": round(waited, 1),
+                             "screen": started["screen"]})
+            progress.step(f"{chosen} не стартовал за {waited:.0f} с: {reason}")
+            continue
+        team.settle(True)
+        term = started["term"]
+        if not session:
+            session = kind.session_of(term)
+            if session:
+                herdr.hc_json("label", terminal, f"chain.session={session}")
+        info_term, _ = herdr.hc_get(old)
+        herdr.hc_json("label", old, f"chain.handed_to={terminal}",
+                      f"chain.handed_turn={(info_term or info['term']).get('turn') or 0}")
+        progress.step(f"передан в {terminal} ({chosen}) за {time.time() - began:.0f} с", done=True, ok=True)
+        told = None
+        if old != me and event == "ход закончен":
+            told, _ = herdr.hc_json("send", old, f"Координатор передан в терминал {terminal} ({chosen}): "
+                                    "ничего больше не делай, скажи пользователю, кому передал.", timeout=120)
+        elif old != me:
+            warnings.append(f"старому координатору не пишу: {event or 'терминала нет'}")
+        if mem:
+            warnings += mem["warnings"]
+        out({"terminal": terminal, **planned, "session_id": session, "status": started.get("status"),
+             "memory": {k: mem[k] for k in ("added", "same", "conflicts", "index_added")} if mem else None,
+             "attempts": attempts, "told_old": bool(told), "took_s": round(time.time() - began, 1),
+             "warnings": warnings})
+        return
+    if attempts:
+        code = 3
+        error = (f"{a.program} не стартовал: {attempts[-1]['reason']}" if a.program else
+                 "преемник не стартовал: " + "; ".join(f"{x['program']} - {x['reason']}" for x in attempts))
+    else:
+        code = 2
+        row = next((r for r in rows if r["program"] == a.program), None) if a.program else None
+        error = f"{a.program} не годен: {row['out']}" if row else "нет годной программы для координатора"
+    progress.step(error, done=True, ok=False)
+    fail(code, error, attempts=attempts, why=why, note=str(note) if note.exists() else None, warnings=warnings,
+         took_s=round(time.time() - began, 1))
+
+
+def cmd_adopt(a) -> None:
+    me = herdr.me()
+    if not me:
+        fail(2, "принимай из терминала Herdr: нет HC_TERMINAL_ID")
+    old = a.from_
+    if not old:
+        term, _ = herdr.hc_get(me)
+        old = ((term or {}).get("labels") or {}).get("chain.handoff_from")
+    if not old:
+        fail(2, "не назван --from, и у твоего терминала нет метки chain.handoff_from")
+    message = (f'Планировщик сменился: теперь терминал {me}. Сдавай и спрашивай через hc send {me} "<текст>", '
+               f"терминалу {old} больше не пиши. Если ждешь ответа на то, что писал {old}, повтори это {me}.")
+    result = []
+    for t in terms_of(old):
+        addr = t["address"]
+        herdr.hc_json("label", addr, f"chain.planner={me}", f"chain.adopted_from={old}")
+        row = {"terminal": addr, "name": t.get("name"), "sent": False}
+        term, _ = herdr.hc_get(addr)
+        st = herdr.status_of((term or {}).get("status")).get("state")
+        if not term or term.get("state") != "live":
+            row["note"] = "завершен"
+        elif st == "blocked":
+            row["note"] = "стоит на диалоге: не пишу, напиши, когда освободится"
+        else:
+            sent, err = herdr.hc_json("send", addr, message, timeout=120)
+            row["sent"] = not err
+            if err:
+                row["note"] = f"hc send не дошел: {err}"
+        result.append(row)
+    out({"adopted": result, "from": old, "planner": me})
+
+
+def agent_rows(programs: dict, project: Path | None) -> list[dict]:
+    rows, planners = [], set()
+    listed = herdr.hc_ls()
+    alive = {t.get("address") for t in listed if t.get("state") == "live"}
+    for t in listed:
+        if not t.get("address"):
+            continue
+        term, _ = herdr.hc_get(t["address"])
+        if not term:
+            continue
+        labels = term.get("labels") or {}
+        kind = kinds.kind_of_terminal(term)
+        basic = None if kind else kinds.basic_program_of_terminal(term, programs)
+        # hc ls names the shell, not an agent that reports no status: only chain's label tells it is there.
+        if not t.get("agent") and not basic:
+            continue
+        program = labels.get("chain.program") or (events.program_of(term, kind, programs, None) if kind else basic)
+        cwd = (term.get("foreground") or {}).get("cwd") or term.get("cwd") or ""
+        if labels.get("chain.planner"):
+            planners.add(labels["chain.planner"])
+        rows.append({"terminal": term.get("address"), "name": term.get("name"), "where": t.get("where"),
+                     "role": labels.get("chain.role"), "program": program,
+                     "kind": kind.name if kind else kinds.BASIC.name if basic else t.get("agent"),
+                     "session": labels.get("chain.session"), "planner": labels.get("chain.planner"),
+                     "taken": bool(labels.get("chain.taken")), "handed_to": labels.get("chain.handed_to"),
+                     "state": herdr.status_of(term.get("status")).get("state"), "cwd": cwd,
+                     "in_project": bool(project and herdr.inside(cwd, str(project)))})
+    for r in rows:
+        # An executor that started a reviewer is a planner too, but its handoff is chain run --handoff.
+        r["coordinator"] = r["role"] not in ("executor", "reviewer") and r["kind"] != kinds.BASIC.name and (
+            r["role"] == "coordinator" or r["terminal"] in planners or not r["role"])
+        r["handed_alive"] = bool(r["handed_to"]) and r["handed_to"] in alive
+    rows.sort(key=lambda r: (not r["in_project"], r["program"] or "~", r["terminal"]))
+    return rows
+
+
+def cmd_accounts(a) -> None:
+    folder = os.path.realpath(os.path.expanduser(a.folder))
+    project = setups.project_of(folder)
+    programs, warnings = herdr.registry()
+    cfg, w = setups.resolve(str(project or folder), "executor", programs)
+    warnings += w
+    now = time.time()
+    exhausted = state.load()
+    default, _ = setups.pool(cfg["default_pool"], programs)
+    allow = cfg.get("allow")
+    rows = []
+    for key, entry in programs.items():
+        # Basic support has its own group and its own mark below; allow never lets it in.
+        if not entry.get("run") or kinds.basic_of(key, entry):
+            continue
+        r = setups.look_at(key, entry, str(project or folder), str(project or folder), now, exhausted, None,
+                           threshold=cfg["threshold"])
+        if (r["out"] or "").startswith("не установлен") and key not in (allow or []):
+            continue
+        rows.append({**r, "default": key in default, "allowed": key in (default if allow is None else allow),
+                     "mark": exhausted.get(key), "past": setups.past(r["usage"], cfg["threshold"], now)})
+    agents = agent_rows(programs, project)
+    options = [k for k, e in programs.items() if e.get("run") and kinds.kind_of(k, e) and herdr.executable(k, e)]
+    basic = basic_here(cfg, programs, project)
+    prefer = {}
+    for role in setups.PREFER_ROLES:
+        prefer[role] = prefer_here(str(project or folder), role, programs, now, exhausted)
+        current = prefer[role]["program"]
+        if current and current not in options and not kinds.basic_of(current, programs.get(current)):
+            options.append(current)
+    by_role = {role: list(options) for role in setups.PREFER_ROLES}
+    if basic["here"]:
+        for item in basic["programs"]:
+            name = item["program"]
+            if item["enabled"] and not setups.look_at(name, programs[name], folder, folder, now, exhausted, None,
+                                                      threshold=cfg["threshold"])["out"]:
+                by_role["executor"].append(name)
+    try:
+        area = team.area_of(folder)
+        revision = team.revision(area)
+    except ValueError as e:
+        warnings.append(f"области: {e}")
+        area, revision = {"active": False}, None
+    out({"folder": folder, "project": str(project) if project else None,
+         "team_project": str(area["project"]) if area["active"] else None, "team_revision": revision,
+         "file": str(project / setups.PROJECT_FILE) if project else None, "allow": allow,
+         "allow_basic": [p for p in allow or [] if kinds.basic_of(p, programs.get(p))],
+         "setup": cfg["setup"], "threshold": cfg["threshold"], "now": now, "accounts": rows, "agents": agents,
+         "basic": basic, "prefer": prefer, "prefer_options": options, "prefer_options_by_role": by_role,
+         "prefer_file": str(setups.SHARED_FILE), "warnings": warnings})
+
+
+def basic_here(cfg: dict, programs: dict, project: Path | None) -> dict:
+    """The panel's group of basic support: whether this place allows it and which installed agents the project lets in."""
+    why = None
+    if not project:
+        why = "нет папки Workflow проекта: отметку писать некуда"
+    elif not cfg["basic_place"]:
+        why = f"базовая поддержка выключена в этом месте (сетап {cfg['basic_setup']}), проект ее не включает"
+    found = []
+    for k, e in programs.items():
+        if not kinds.basic_of(k, e) or not herdr.executable(k, e):
+            continue
+        desc = setups.description(k, e, cfg)
+        found.append({"program": k, "name": e.get("name") or k, "enabled": k in cfg["basic_on"],
+                      "status": bool(desc.get("status")), "lines": setups.basic_lines(desc)[1:-1]})
+    return {"here": why is None, "why": why, "setup": cfg["basic_setup"], "programs": found,
+            "note": setups.BASIC_PANEL}
+
+
+def prefer_here(folder: str, role: str, programs: dict, now: float, exhausted: dict) -> dict:
+    """The account the setting names for a role and why this project would not take it now (None - it would)."""
+    cfg, _ = setups.resolve(folder, role, programs)
+    prefer = cfg.get("prefer")
+    if not prefer:
+        return {"program": None, "problem": None}
+    keys, _ = setups.admitted(cfg, programs)
+    problem = outside(prefer, programs, keys, cfg)
+    if not problem:
+        r = setups.look_at(prefer, programs[prefer], folder, folder, now, exhausted, None, threshold=cfg["threshold"])
+        hit = setups.past(r["usage"], cfg["threshold"], now)
+        problem = r["out"] or ("за порогом: " + ", ".join(f"{setups.WINDOW_NAMES[h['window']]} {h['used']}% (порог {h['limit']}%)"
+                                                          for h in hit) if hit else None)
+    return {"program": prefer, "problem": problem}
+
+
+def cmd_prefer(a) -> None:
+    programs, _ = herdr.registry()
+    try:
+        for item in a.set or []:
+            role, _, program = item.partition("=")
+            if role not in setups.PREFER_ROLES:
+                fail(2, f"{item}: роль - {' или '.join(setups.PREFER_ROLES)}")
+            entry = programs.get(program) or {}
+            if program == "any":
+                program = None
+            elif kinds.basic_of(program, entry):
+                if role != "executor":
+                    fail(2, f"{item}: базовую поддержку можно предпочесть только для исполнителя")
+                if not herdr.executable(program, entry):
+                    fail(2, f"{item}: {program} не установлен")
+            elif not entry.get("run") or not kinds.kind_of(program, entry):
+                fail(2, f"{item}: в реестре Herdr нет программы {program} с run, которую chain умеет запускать")
+            setups.write_prefer(role, program)
+    except ValueError as e:
+        fail(2, str(e))
+    data, err = setups.read_json(setups.SHARED_FILE)
+    out({"file": str(setups.SHARED_FILE),
+         "prefer": {role: (data.get("prefer") or {}).get(role) for role in setups.PREFER_ROLES},
+         "warnings": [err] if err else []})
+
+
+def cmd_allow(a) -> None:
+    folder = os.path.realpath(os.path.expanduser(a.folder))
+    project = setups.project_of(folder)
+    if not project:
+        fail(2, f"у {folder} нет папки Workflow (.herdr-workflow) ни в ней, ни выше: отметки писать некуда")
+    try:
+        if a.reset:
+            path = setups.write_allow(project, None)
+            out({"file": str(path), "allow": None})
+            return
+        programs, _ = herdr.registry()
+        cfg, _ = setups.resolve(str(project), "executor", programs)
+        # The first mark writes the default pool down: only full kinds, basic support has its own mark.
+        allow = list(cfg["allow"]) if "allow" in cfg else \
+            [k for k in setups.pool(cfg["default_pool"], programs)[0] if not kinds.basic_of(k, programs[k])]
+        for item in a.set or []:
+            program, _, value = item.partition("=")
+            if value not in ("on", "off"):
+                fail(2, f"{item}: нужно <программа>=on или =off")
+            # Off takes out any name the list holds: basic names of the old allow, gone programs.
+            if value == "off" and program in allow:
+                allow.remove(program)
+                continue
+            if program not in programs or not programs[program].get("run"):
+                fail(2, f"программы {program} с run нет в реестре Herdr")
+            if value == "on" and kinds.basic_of(program, programs[program]):
+                fail(2, f"{program} - базовая поддержка, allow ее не включает: chain basic {folder} --set {item}")
+            if value == "on" and program not in allow:
+                allow.append(program)
+        order = list(programs)
+        allow.sort(key=lambda p: order.index(p) if p in order else len(order))
+        path = setups.write_allow(project, allow)
+    except ValueError as e:
+        fail(2, str(e))
+    out({"file": str(path), "allow": allow})
+
+
+def cmd_basic(a) -> None:
+    """The project's mark of basic support: which agents beyond the full kinds it lets in. Writes only "basic"."""
+    folder = os.path.realpath(os.path.expanduser(a.folder))
+    project = setups.project_of(folder)
+    if not project:
+        fail(2, f"у {folder} нет папки Workflow (.herdr-workflow) ни в ней, ни выше: отметку писать некуда")
+    programs, _ = herdr.registry()
+    cfg, warnings = setups.resolve(str(project), "executor", programs)
+    marked = list(cfg["basic_on"])
+    for item in a.set or []:
+        program, _, value = item.partition("=")
+        if not (programs.get(program) or {}).get("run"):
+            fail(2, f"программы {program} с run нет в реестре Herdr")
+        if not kinds.basic_of(program, programs[program]):
+            fail(2, f"{program} - полный вид, его включает allow (chain allow), а не basic")
+        if value not in ("on", "off"):
+            fail(2, f"{item}: нужно <программа>=on или =off")
+        if value == "on" and not cfg["basic_place"]:
+            fail(2, f"базовая поддержка выключена в этом месте (сетап {cfg['basic_setup']}): проект ее не включает")
+        if value == "on" and program not in marked:
+            marked.append(program)
+        if value == "off" and program in marked:
+            marked.remove(program)
+    try:
+        path = setups.write_project(project, "basic", marked or None)
+    except ValueError as e:
+        fail(2, str(e))
+    out({"file": str(path), "basic": marked, "warnings": warnings})
+
+
+def areas_view(cwd, programs):
+    """What the areas editor shows: the stored areas and where this folder belongs."""
+    known = team.areas_read()
+    data, version, first, _ = known
+    area = team.area_of(cwd, known)
+    profiles = [{"name": name, "provider": team.provider_of(name, entry)}
+                for name, entry in programs.items() if entry.get("run")]
+    return {"version": version, **data, "supportsInheritance": True,
+            "project": str(area["project"]), "active": area["active"],
+            "root": area["root"], "set": area["set"], "firstRun": first, "profiles": profiles}
+
+
+def cmd_areas(a, programs):
+    if a.action == "save-areas":
+        try:
+            team.save_areas(a.request)
+        except team.Stale as e:
+            fail(2, str(e), areas=areas_view(a.cwd, programs))
+    out(areas_view(a.cwd, programs))
+
+
+def model_view(area, scope, programs, store, error):
+    project = area["project"]
+    sources = []
+    for path in (setups.SHARED_FILE, project / setups.PROJECT_FILE):
+        data, why = setups.read_json(path)
+        if why:
+            raise ValueError(why)
+        sources.append(data)
+    store, error = model_catalog.additions_for(sources[1], (store, error))
+    profiles = {}
+    for key in team.ROLES:
+        role = "executor" if key in team.LEVELS else key
+        cfg, _ = setups.resolve(str(project), role, programs, weight=team.WEIGHTS.get(key), common_role=scope != "project")
+        for name in setups.admitted(cfg, programs)[0]:
+            entry = programs[name]
+            provider = team.provider_of(name, entry)
+            if provider not in team.PROVIDERS or kinds.basic_of(name, entry) and key not in team.LEVELS:
+                continue
+            if name not in profiles:
+                details = {"provider": provider}
+                details["models"] = team.catalog(name, entry, (store, error), details)
+                profiles[name] = details
+            profiles[name].setdefault("rows", []).append(key)
+    version = model_catalog.fingerprint([str(project), scope, area["set"], sources, programs, profiles, store, error])
+    return {"profiles": profiles, "version": version}
+
+
+def cmd_models(a):
+    def current(fd=None):
+        area = team.area_at(a.cwd)
+        programs, warnings = herdr.registry()
+        store, error = model_catalog.read_store(fd)
+        view = model_view(area, a.scope, programs, store, error)
+        return view, store, warnings
+
+    if a.action == "models":
+        out(current()[0])
+        return
+    with model_catalog.directory(create=True) as fd:
+        view, store, warnings = current(fd)
+        name = a.request.get("profile")
+        try:
+            model_catalog.check_version(a.request.get("version"), view["version"])
+            profile = view["profiles"].get(name) if isinstance(name, str) else None
+            if not profile or "identity" not in profile:
+                raise ValueError("Профиль недоступен")
+            if any(str(herdr.PROGRAMS_FILE) in w for w in warnings):
+                raise ValueError("Не удалось прочитать реестр профилей")
+            model_catalog.change(store, profile["identity"], profile, a.request.get("model"), a.action == "add-model")
+        except ValueError as e:
+            fail(2, str(e), catalog=view)
+        model_catalog.write(fd, store)
+        out(current(fd)[0])
+
+
+def cmd_team(a):
+    if not isinstance(a.request, dict):
+        raise ValueError("ожидался объект запроса")
+    if a.action in ("models", "add-model", "remove-model"):
+        cmd_models(a)
+        return
+    if a.action in ("areas", "save-areas"):
+        cmd_areas(a, herdr.registry()[0])
+        return
+    area = team.area_at(a.cwd)
+    project = area["project"]
+    if a.action in ("save", "restore"):
+        if a.from_:
+            programs, _ = herdr.registry()
+            info = old_info(a.from_, programs)
+            if not info["folder"] or team.project_at(info["folder"]) != project:
+                raise ValueError("проект координатора изменился: откройте передачу заново")
+        visible = None
+        if a.action == "save":
+            compact_registered(a.request.get("changes"))
+            if names_listed(a.request.get("changes")):
+                programs, _ = herdr.registry()
+                names_registered(a.request["changes"], programs)
+                visible = pool_names(project, programs, a.scope != "project")
+        version = team.save(a.cwd, a.scope, a.request, a.action == "restore", visible)
+        out({"project": version["cwd"], "version": version})
+        return
+    path = team.paths(area)[a.scope]
+    if path is None:
+        raise ValueError("у области проекта нет набора: правила задаются в Общих или в проекте")
+    docs, versions = team.snapshot(area, a.scope)
+    revision = team.revision(area, versions)
+    backup = team.backup_path(path, docs[a.scope])
+    base = docs[a.scope].get("rows", {})
+    programs, warnings = herdr.registry()
+    visible = pool_names(project, programs, a.scope != "project")
+    docs[a.scope] = team.changed(docs[a.scope], a.request.get("changes", {}), visible)
+    for lower in team.layers(docs):
+        if lower == a.scope:
+            break
+        docs[lower] = {}
+    catalogue = model_view(area, a.scope, programs, *model_catalog.read_store())
+    rows, facts = {}, {"catalogues": {n: p["models"] for n, p in catalogue["profiles"].items()}}
+    full = a.action == "show" or a.summary
+    queries = [("coordinator", None), *((level, category) for level in team.LEVELS for category in (None, *team.TYPES)),
+               ("reviewer", None)] if full else []
+    selected = (a.row, a.category if a.row in team.LEVELS else None)
+    if selected not in queries:
+        queries.append(selected)
+    for key, category in queries:
+        role = "executor" if key in team.LEVELS else key
+        cfg, chosen, why, w, profiles, result = decision(
+            project, project, role, key, category, programs, docs=docs, every_login=True, facts=facts,
+            common_role=a.scope != "project", area=area)
+        row_key = key + ("." + category if category else "")
+        parent_docs = {**docs, a.scope: team.changed(docs[a.scope], {row_key: None})}
+        parent_rule, parent_scope, parent_key = team.effective(parent_docs, key, category)
+        result["parent"] = {**team.source(area, parent_scope), "key": parent_key,
+                            "rule": parent_rule, "planned": parent_rule["primary"] if parent_rule else result["legacy"]}
+        rows[row_key] = result
+    key = a.row + (f".{a.category}" if a.category and a.row in team.LEVELS else "")
+    selected = rows[key]
+    parent_docs = {**docs, a.scope: team.changed(docs[a.scope], {team.ROUTING: None, team.EXCEPTIONS: None})}
+    if a.exception:
+        item, _ = team.exception(docs, a.exception)
+        if not item:
+            raise ValueError(f"нет правила команды {a.exception}")
+        if item["level"] != a.row:
+            raise ValueError(f"правило {a.exception} для уровня {item['level']}, а --row {a.row}")
+        *_, selected = decision(project, project, "executor", a.row, a.category, programs, docs=docs, every_login=True,
+                                facts=facts, common_role=a.scope != "project", exception=(a.exception, None),
+                                area=area)
+        parent_item, parent_scope = team.exception(parent_docs, a.exception)
+        selected["parent"] = {**team.source(area, parent_scope), "key": team.EXCEPTIONS,
+                              "rule": parent_item["rule"] if parent_item else None,
+                              "planned": parent_item["rule"]["primary"] if parent_item else None}
+
+    def inherited(read, field):
+        (value, scope), (parent, parent_scope) = read(docs), read(parent_docs)
+        return {field: value, **team.source(area, scope), "parent": {field: parent, **team.source(area, parent_scope)}}
+    affected = a.request.get("changes") or [team.EXCEPTIONS if a.exception else key]
+    routing, exceptions = inherited(team.routing, "strategy"), inherited(team.exceptions, "items")
+    out({"project": str(project), "scope": a.scope, "set": area["set"], "version": versions,
+         "team_revision": revision, "areas": areas_view(a.cwd, programs),
+         "routing": routing, "exceptions": exceptions,
+         "base": base, "selected": selected, "rows": rows, "profiles": catalogue["profiles"], "models_version": catalogue["version"],
+         "pools": pool_view(docs, a.scope, visible, area),
+         "compact": compact_view(project, a.scope, docs, base, programs, rows, area),
+         "restore": backup.is_file(),
+         "inheritors": team.inheritors(affected, a.scope, area) if a.scope != "project" else [], "warnings": warnings})
+
+
+def pool_names(project, programs, common_role):
+    """{provider: profiles the project's roles admit}, in the order of choice."""
+    found = {}
+    for role in ("executor", "reviewer", "coordinator"):
+        cfg, _ = setups.resolve(str(project), role, programs, common_role=common_role)
+        for name in setups.admitted(cfg, programs)[0]:
+            provider = team.provider_of(name, programs[name])
+            if provider in team.PROVIDERS and name not in found.setdefault(provider, []):
+                found[provider].append(name)
+    return found
+
+
+def pool_view(docs, scope, visible, area):
+    """Pools for the editor: the profiles this project sees in the saved order, new ones at the end."""
+    result = {}
+    for name in team.PROVIDERS:
+        seen = visible.get(name, [])
+        here = team.pool(docs, name)
+        if not seen and here["scope"] == "legacy":
+            continue
+        parent = team.pool({**docs, scope: team.changed(docs[scope], {team.POOL + name: None})}, name)
+
+        def shown(setting):
+            return {"order": [n for n in setting["order"] if n in seen] + [n for n in seen if n not in setting["order"]],
+                    "strategy": setting["strategy"], **team.source(area, setting["scope"])}
+        result[name] = {**shown(here), "parent": shown(parent)}
+    return result
+
+
+def targets_of(key, rule):
+    """Every queue target a saved row or an edit names, exceptions included."""
+    if not isinstance(rule, dict):
+        return []
+    if key == team.EXCEPTIONS:
+        items = rule.get("items") if isinstance(rule.get("items"), list) else []
+        return [t for item in items if isinstance(item, dict) for t in targets_of(str(item.get("level")), item.get("rule"))]
+    if team.pool_provider(key) or team.compact_profile(key) or key == team.ROUTING:
+        return []
+    extra = rule.get("extra") if isinstance(rule.get("extra"), list) else []
+    return [t for t in (rule.get("primary"), rule.get("fallback"), *extra) if isinstance(t, dict)]
+
+
+def names_listed(changes):
+    return isinstance(changes, dict) and any(
+        team.pool_provider(key) or any("profiles" in t for t in targets_of(key, rule))
+        for key, rule in changes.items())
+
+
+def names_registered(changes, programs):
+    """Names in a pool order or a profile list must be registry programs of that provider."""
+    for key, rule in changes.items():
+        if rule is None or not team.valid_key(key) or team.compact_profile(key):
+            continue
+        team.validate(key, rule)
+        if team.pool_provider(key):
+            pairs = [(team.pool_provider(key), name) for name in rule.get("order", [])]
+        else:
+            pairs = [(t["provider"], name) for t in targets_of(key, rule) for name in t.get("profiles", [])]
+        for provider, name in pairs:
+            entry = programs.get(name)
+            if not entry or not entry.get("run") or team.provider_of(name, entry) != provider:
+                raise ValueError(f"{key}: {name} - не профиль {provider} из реестра Herdr")
+
+
+def claude_profile(name, programs):
+    entry = programs.get(name)
+    return bool(entry and entry.get("run") and getattr(kinds.kind_of(name, entry), "name", None) == "claude")
+
+
+def compact_registered(changes):
+    """A new window needs a Claude profile of the registry; resetting a stale one does not."""
+    if not isinstance(changes, dict):
+        return
+    programs = None
+    for key, rule in changes.items():
+        name = team.compact_profile(key)
+        if name and rule is not None:
+            programs = programs or herdr.registry()[0]
+            if not claude_profile(name, programs):
+                raise ValueError(f"{key}: такого профиля Claude нет в реестре Herdr")
+
+
+def compact_view(project, scope, docs, base, programs, rows, area):
+    """Executor compaction per Claude profile for the editor: value here, what it inherits, the profile's own."""
+    cfg, _ = setups.resolve(str(project), "executor", programs, common_role=scope != "project")
+    role = cfg.get("claude") or {}
+    pool = setups.admitted(cfg, programs)[0]
+    names = [n for n in programs if claude_profile(n, programs)]
+    names += sorted({team.compact_profile(k) for k in [*base, *docs[scope].get("rows", {})]
+                     if team.compact_profile(k) and team.compact_profile(k) not in names})
+    found = [role.get("autocompact")]
+    for doc in docs.values():
+        found += [r.get("window") for k, r in doc.get("rows", {}).items() if team.compact_profile(k)]
+    profiles = {}
+    for name in names:
+        key = team.COMPACT + name
+        registered = claude_profile(name, programs)
+        own = kinds.kind_of(name, programs[name]).profile_settings(programs[name]) if registered else {}
+        per_model = own.get("modelSettings") if isinstance(own.get("modelSettings"), dict) else {}
+        found += [own.get("autoCompactWindow"), *(v.get("autoCompactWindow") for v in per_model.values() if isinstance(v, dict))]
+        models = set()
+        for row_key, result in rows.items():
+            if row_key.partition(".")[0] in team.LEVELS:
+                rule = result["rule"]
+                for target in [t for _, t in team.queue(rule)] if rule else ({"provider": "claude"},):
+                    if target["provider"] == "claude" and team.allows(target, name):
+                        models.add(target.get("model") or role.get("model") or own.get("model"))
+        for item in team.exceptions(docs)[0]:
+            for _, target in team.queue(item["rule"]):
+                if target["provider"] == "claude" and team.allows(target, name):
+                    models.add(target.get("model") or role.get("model") or own.get("model"))
+        inherited = team.compact({**docs, scope: team.changed(docs[scope], {key: None})}, name)
+        profiles[name] = {"key": key, "registered": registered, "pool": name in pool,
+                          "here": (docs[scope].get("rows", {}).get(key) or {}).get("window"),
+                          "parent": {"value": inherited[0] if inherited[1] else role.get("autocompact") or "profile",
+                                     **team.source(area, inherited[1] or ("legacy" if role.get("autocompact") else "profile"))},
+                          "own": {m: team.own_window(own, m) for m in sorted(filter(None, models))
+                                  if str(m).startswith("claude-")},
+                          "unknown": sorted(str(m or "") for m in models if not str(m or "").startswith("claude-"))}
+    options = sorted(set(team.WINDOWS) | {v for v in found if type(v) is int and team.valid_window(v)})
+    return {"options": options, "profiles": profiles}
+
+
+def cmd_inspect(a):
+    spec = spec_path(a.spec)
+    folder = wrapper_of(spec)
+    if not team.personal(folder):
+        fail(2, "Enable the project in Accounts and team before external review")
+    if not in_workspace(spec) and not a.dry_run:
+        fail(2, "внешняя проверка спеки вне папки Workflow недоступна: перенеси спеку в .herdr-workflow проекта")
+    programs, _ = herdr.registry()
+    basic = {name: "нет изолированного режима проверки" for name, entry in programs.items()
+             if entry.get("run") and not kinds.kind_of(name, entry)}
+    if a.resume and not a.program:
+        raise ValueError("для повторной проверки укажите профиль предыдущего рецензента")
+    cfg, chosen, why, warnings, rows, route = decision(folder, spec, "reviewer", None, None, programs,
+                                                       explicit=a.program, skip=basic, dry=True, enforce=True,
+                                                       launch=not a.dry_run)
+    if not chosen:
+        fail(2, "нет доступного независимого ревьюера", team=route, why=why, warnings=warnings)
+    entry = programs[chosen]
+    kind = kinds.kind_of(chosen, entry)
+    options = {k: v for k, v in cfg.get(kind.name, {}).items() if k in ("model", "effort")}
+    role_args = kind.role_args(options, entry)
+    if a.stage == "critique":
+        prompt = (f"Прочитай спецификацию {spec}. Назови проверяемые ошибки и риски по серьезности: "
+                  "что сломается, какие допущения не проверены и какие условия приемки нельзя проверить.")
+    else:
+        prompt = (f"Сверь git diff по базам и головам каждого репозитория в спецификации {spec} с целью, "
+                  "границами и приемкой, включая названное незакоммиченным. Для замечаний дай сценарий "
+                  "воспроизведения. Если проверка недоступна, назови ее. Файлы проекта не меняй.")
+    if a.resume:
+        prompt += " Проверь изменения с прошлого круга в этом разговоре."
+    if kind.name == "codex":
+        mode = ["resume", str(a.resume), "-c", 'sandbox_mode="read-only"'] if a.resume else ["-s", "read-only"]
+        argv = [*entry["run"], "exec", *mode, *role_args, "--json", "--skip-git-repo-check",
+                "-c", 'approval_policy="never"', prompt]
+    else:
+        resume = ["--resume", str(a.resume)] if a.resume else []
+        argv = [*entry["run"], "-p", *resume, *role_args, "--permission-mode", "plan", "--output-format", "json",
+                "--tools", "Read,Glob,Grep,Bash", "--allowedTools", "Read", "Glob", "Grep",
+                "Bash(git diff *)", "Bash(git status *)", "Bash(git log *)", "--", prompt]
+    if a.dry_run:
+        out({"program": chosen, "team": route, "argv": argv, "warnings": warnings})
+        return
+    run = subprocess.Popen(argv, cwd=folder, stdout=subprocess.PIPE, text=True)
+    team.settle(True)
+    stdout, _ = run.communicate()
+    if run.returncode:
+        fail(run.returncode, "рецензент завершился с ошибкой", program=chosen)
+    if kind.name == "codex":
+        messages = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+        session = next((m.get("thread_id") for m in messages if m.get("type") == "thread.started"), a.resume)
+        replies = [m["item"].get("text") for m in messages if m.get("type") == "item.completed"
+                   and (m.get("item") or {}).get("type") == "agent_message"]
+        reply = "\n".join(filter(None, replies))
+    else:
+        result = json.loads(stdout)
+        session = result.get("session_id")
+        reply = result.get("result") if not result.get("is_error") else None
+    if not reply:
+        fail(2, "рецензент не вернул текст заключения", program=chosen)
+    if a.output:
+        dest = Path(a.output)
+        with tempfile.NamedTemporaryFile(mode="w", dir=dest.parent, delete=False) as report:
+            try:
+                report.write(reply + "\n")
+                report.flush()
+                os.replace(report.name, dest)
+            finally:
+                Path(report.name).unlink(missing_ok=True)
+    else:
+        print(reply)
+    print(f"Профиль {chosen}, сессия {session or 'неизвестна'}", file=sys.stderr)
+
+
+def main() -> None:
+    herdr.extend_cli_path()
+    p = argparse.ArgumentParser(prog="chain", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", aliases=["запуск"], help="открыть агента в своей вкладке")
+    r.add_argument("spec")
+    r.add_argument("--role", default="executor")
+    r.add_argument("--program", help="программа из реестра Herdr; без нее - выбор по пулу роли")
+    r.add_argument("--exclude", action="append", default=[], metavar="P", help="пропустить программу прошлой попытки")
+    r.add_argument("--model")
+    r.add_argument("--handoff", action="store_true", help="передача после лимита: не больше двух на задачу")
+    r.add_argument("--start-wait", type=float, default=START_WAIT_S, help="секунд ждать старта (90)")
+    r.add_argument("--dry-run", action="store_true")
+    r.set_defaults(func=cmd_run)
+    t = sub.add_parser("take", aliases=["взять"], help="дать задачу уже открытому агенту")
+    t.add_argument("terminal")
+    t.add_argument("spec")
+    t.add_argument("--role", default="executor")
+    t.set_defaults(func=cmd_take)
+    s = sub.add_parser("status", aliases=["статус"], help="одно событие агента")
+    s.add_argument("terminal")
+    s.add_argument("--turn", type=int, help="ход, который ты уже видел")
+    s.add_argument("--stuck", type=float, default=None,
+                   help="минут без роста транскрипта (20), у агента без статуса - без смены экрана (10)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_status)
+    w = sub.add_parser("wait", aliases=["ждать"], help="один hc wait, затем статус")
+    w.add_argument("terminal", nargs="?")
+    w.add_argument("--timeout", type=float, default=20, help="минут до проверки (20)")
+    w.add_argument("--stuck", type=float, default=None)
+    w.add_argument("--no-limit", action="store_true", help="не проверять свой порог (передача не вышла, ждешь сброса)")
+    w.set_defaults(func=cmd_wait)
+    c = sub.add_parser("close", aliases=["закрыть"], help="закрыть своего агента после приемки")
+    c.add_argument("terminal")
+    c.add_argument("--accepted", action="store_true",
+                   help="отметить приемку при закрытии (обязательно для агента без статуса)")
+    c.set_defaults(func=cmd_close)
+    stats = sub.add_parser("stats", help="статистика исполнителей",
+                           description="Попытки run и take, включая передачи. Время до отметки включает ожидание. "
+                           "Изменение лимитов относится ко всему профилю, в том числе к параллельной работе. "
+                           "Прочерк означает, что нет свежей пары замеров в одном окне. Конец хода и закрытие "
+                           "без --accepted не означают приемку. История хранится в ~/.local/state/chain/attempts.sqlite "
+                           "без текста задания, путей и вывода терминала.")
+    stats.add_argument("--days", type=int, default=7, help="сколько дней показать (по умолчанию 7)")
+    stats.add_argument("--cwd", help="только проект с этим корнем")
+    stats.add_argument("--json", action="store_true")
+    stats.set_defaults(func=cmd_stats)
+    outcome = sub.add_parser("outcome", help="отметить итог исполнителя без закрытия")
+    outcome.add_argument("terminal")
+    outcome.add_argument("outcome", choices=attempts.OUTCOMES)
+    outcome.set_defaults(func=cmd_outcome)
+    g = sub.add_parser("agents", help="пул и выбор для проекта")
+    g.add_argument("folder", nargs="?", default=".")
+    g.add_argument("--role", default="executor")
+    g.set_defaults(func=cmd_agents)
+    u = sub.add_parser("setup", help="роль, которую возьмет запуск; setup init - записать общий файл")
+    u.add_argument("folder", nargs="?", default=".")
+    u.add_argument("--role", default="executor")
+    u.set_defaults(func=cmd_setup)
+    m = sub.add_parser("mark", help="отметить программу исчерпанной вручную")
+    m.add_argument("program")
+    m.add_argument("--limit", required=True, help="5ч, неделя, модель, траты, вход, блок (держит до chain clear)")
+    m.add_argument("--minutes", type=int)
+    m.set_defaults(func=cmd_mark)
+    cl = sub.add_parser("clear", help="снять отметку")
+    cl.add_argument("program")
+
+    li = sub.add_parser("limit", aliases=["порог"], help="свой остаток против порога: работать, ждать, передать")
+    li.add_argument("folder", nargs="?")
+    li.add_argument("--role", help="роль для порога и пула (по метке терминала, иначе coordinator)")
+    li.add_argument("--json", action="store_true")
+
+    no = sub.add_parser("note", aliases=["записка"], help="черновик записки передачи в .herdr-workflow/handoff")
+    no.add_argument("--from", dest="from_", help="терминал координатора (свой по умолчанию)")
+
+    h = sub.add_parser("handoff", aliases=["передать"], help="передать координатора другому аккаунту")
+    h.add_argument("--note", help="записка; без нее - прошлая записка и хвост разговора старого")
+    h.add_argument("--from", dest="from_", help="терминал старого координатора (свой по умолчанию)")
+    h.add_argument("--program", help="только этот аккаунт: не стартовал - ошибка, другой не берется")
+    h.add_argument("--target", type=json.loads, help="разовый выбор провайдера, профиля и модели в JSON")
+    h.add_argument("--expect", type=json.loads, help="ранее подтвержденный профиль, модель и усилие")
+    h.add_argument("--expect-project", help="проект старого координатора при подтверждении")
+    h.add_argument("--start-wait", type=float, default=HANDOFF_WAIT_S, help=f"секунд ждать старта ({HANDOFF_WAIT_S})")
+    h.add_argument("--dry-run", action="store_true")
+    h.add_argument("--force", action="store_true", help="передать еще раз, хотя прошлый преемник жив")
+
+    ad = sub.add_parser("adopt", aliases=["принять"], help="забрать исполнителей старого координатора")
+    ad.add_argument("--from", dest="from_")
+
+    ac = sub.add_parser("accounts", aliases=["аккаунты"], help="аккаунты, отметки проекта и агенты (JSON для панели)")
+    ac.add_argument("folder", nargs="?", default=".")
+
+    al = sub.add_parser("allow", help="отметки проекта: какие аккаунты можно брать")
+    al.add_argument("folder")
+    al.add_argument("--set", action="append", metavar="ПРОГРАММА=on|off")
+    al.add_argument("--reset", action="store_true", help="убрать отметки: снова по умолчанию")
+    ba = sub.add_parser("basic", help="отметка проекта: какие агенты базовой поддержки можно брать")
+    ba.add_argument("folder")
+    ba.add_argument("--set", action="append", metavar="ПРОГРАММА=on|off")
+    ba.set_defaults(func=cmd_basic)
+    pr = sub.add_parser("prefer", help="кого брать первым во всех проектах: аккаунт или any - любой свободный")
+    pr.add_argument("--set", action="append", metavar="РОЛЬ=ПРОГРАММА|any", help="роль - executor или coordinator")
+    cl.set_defaults(func=cmd_clear)
+    li.set_defaults(func=cmd_limit)
+    no.set_defaults(func=cmd_note)
+    h.set_defaults(func=cmd_handoff)
+    ad.set_defaults(func=cmd_adopt)
+    ac.set_defaults(func=cmd_accounts)
+    al.set_defaults(func=cmd_allow)
+    pr.set_defaults(func=cmd_prefer)
+    tm = sub.add_parser("team", help="назначения и прогноз для проекта")
+    tm.add_argument("action", choices=("show", "preview", "save", "restore", "areas", "save-areas", "models", "add-model", "remove-model"))
+    tm.add_argument("--cwd", required=True)
+    tm.add_argument("--from", dest="from_", help="проверить проект координатора перед сохранением")
+    tm.add_argument("--scope", choices=team.SCOPES, default="project")
+    tm.add_argument("--summary", action="store_true")
+    tm.add_argument("--row", choices=team.ROLES, default="complex")
+    tm.add_argument("--category", choices=team.TYPES)
+    tm.add_argument("--exception", help="прогноз правила команды; --row - его уровень")
+    tm.add_argument("--request", type=json.loads, default={})
+    tm.set_defaults(func=cmd_team)
+    ins = sub.add_parser("inspect", help="независимая критика или ревью")
+    ins.add_argument("stage", choices=("critique", "review"))
+    ins.add_argument("spec")
+    ins.add_argument("--dry-run", action="store_true")
+    ins.add_argument("--output", help="сохранить заключение после успешного ответа")
+    ins.add_argument("--program")
+    ins.add_argument("--resume", type=uuid.UUID)
+    ins.set_defaults(func=cmd_inspect)
+    a = p.parse_args()
+    try:
+        if getattr(a, "target", None):
+            team.validate("coordinator", {"primary": a.target, "fallback": None})
+        a.func(a)
+    except (ValueError, OSError) as e:
+        fail(2, str(e))
+    finally:
+        team.settle(False)
+
+
+if __name__ == "__main__":
+    main()

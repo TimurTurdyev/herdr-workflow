@@ -1,4 +1,6 @@
-# Herdr Workflow v0.1.0
+# Layout and individual components v0.1.0
+
+For the combined archive with both helpers, use [Full Setup](FULL-SETUP.md).
 
 A macOS workspace for Herdr with project search, editor and diff tabs, Git changes, agent status and usage in one layout. English and Russian are available in Workflow Settings.
 

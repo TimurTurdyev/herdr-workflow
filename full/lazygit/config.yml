@@ -1,0 +1,30 @@
+# lazygit opened from Herdr's Git panel writes to git; the user's hooks always run (bin/git refuses the rest).
+git:
+  # A "WIP" message would otherwise skip the commit hooks.
+  skipHookPrefix: ""
+  # lazygit's force push lacks --force-if-includes and guards no branch: force push goes through guard.mjs.
+  disableForcePushing: true
+os:
+  editPreset: micro
+gui:
+  # Git's own words (Stage, Commit, Stash): the Russian ones are longer and fewer key hints fit the bottom line.
+  language: en
+  showCommandLog: false
+  showRandomTip: false
+  # The panel in use gets the height, the others shrink to a few lines.
+  expandFocusedSidePanel: true
+  # Stacked panels in a narrow pane hide the key hints.
+  portraitMode: never
+disableStartupPopups: true
+# Back from micro without an extra Enter; a command that fails still waits for one.
+promptToReturnFromSubprocess: false
+keybinding:
+  files:
+    # Only the key: the ? menu still lists it, bin/git refuses it (and "stash unstaged").
+    commitChangesWithoutHook: <disabled>
+customCommands:
+  - key: "!"
+    context: global
+    description: "Force push (lease + if-includes; not main, master or the default branch)"
+    command: '"$HOME/Library/Application Support/lazygit/guard.mjs" force-push'
+    output: terminal

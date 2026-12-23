@@ -1,0 +1,14 @@
+#!/usr/bin/python3 -I
+"""The coordinator menu imports this entry point as a Python module."""
+import os
+from pathlib import Path
+import runpy
+import sys
+
+home = Path.home()
+script = str(home / ".agents/skills/chain/scripts/chain")
+if __name__ == "__main__":
+    python = str(home / ".local/share/herdr-workflow/runtime/bin/python")
+    os.execv(python, [python, "-I", "-S", "-B", script, *sys.argv[1:]])
+else:
+    globals().update({k: v for k, v in runpy.run_path(script).items() if not k.startswith("__")})

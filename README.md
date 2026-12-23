@@ -2,11 +2,11 @@
 
 A [Herdr](https://herdr.dev/) layout for macOS. Take a bug report from Telegram, split the work between coding agents and check the patch in Git Log.
 
-[Download v0.1.0](https://github.com/TimurTurdyev/herdr-workflow/releases/tag/v0.1.0) · [Install](INSTALL.md) · [Recipe for agents](RECIPE.md) · [Licenses](ORIGINS.md) · [По-русски](#о-раскладке)
+[Full Setup](FULL-SETUP.md) · [Layout and components v0.1.0](https://github.com/TimurTurdyev/herdr-workflow/releases/tag/v0.1.0) · [Install](INSTALL.md) · [Recipe for agents](RECIPE.md) · [Licenses](ORIGINS.md) · [По-русски](#о-раскладке)
 
 ![A coordinator follows two fixes and a code review in the same window](preview.png)
 
-*Mockups with fictional data. The team features need `chain`. Telegram needs `workflow-chat`. Install these separately.*
+*Mockups with fictional data. The team features need `chain`. Telegram needs `workflow-chat`. Full Setup includes both.*
 
 ## One bug, three agents
 
@@ -28,7 +28,7 @@ In **Git → Log**, pick the API repository. Follow the merge or search by branc
 
 ## Pick a package
 
-Use **herdr-workflow.zip** for the complete layout. To keep your current layout, choose a feature ZIP from the release. Packages include the mods they need and describe where to place them. Usage and Agents include the same three mods with different entry points.
+Choose **herdr-workflow-full.zip** for the guided installation with both helpers. Choose **herdr-workflow.zip** for just the layout and mods. To keep your current layout, choose a feature ZIP from the release. Packages include the mods they need and describe where to place them. Usage and Agents include the same three mods with different entry points.
 
 Check a ZIP against an existing profile before copying files. The check is read-only and requires Python 3.9 or later.
 
@@ -40,7 +40,7 @@ Review files marked as conflicts. Only copy new folders. Keep your current short
 
 ## Requirements
 
-For the full layout use Herdr with hc, Git, ripgrep, Node.js 18+, Python 3.11+ and Perl. Weekly CLI quota measurement uses tmux. Team management and Telegram require compatible external tools, `chain` and `workflow-chat`, which are distributed separately. English and Russian are available in Workflow Settings.
+For the full layout use Herdr with hc, Git, ripgrep, Node.js 18+, Python 3.11+ and Perl. Weekly CLI quota measurement uses tmux. Team management and Telegram require compatible external tools, `chain` and `workflow-chat`, included in Full Setup. English and Russian are available in Workflow Settings.
 
 Mods may run programs and access project files or local session metadata. Review their code before using them with trusted projects. See [the recipe](RECIPE.md) for network access and shared settings.
 
@@ -50,11 +50,11 @@ Original Workflow code is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOT
 
 В демонстрационном проекте покупатель дважды нажал «Оплатить» и получил два заказа. В [Telegram](screenshots/telegram.png) выбираем два сообщения и копируем запрос агенту. [Координатор](preview.png) делит работу между исполнителями и отправляет задачу на независимую проверку. В [Git Log](screenshots/git.png) выбираем репозиторий, находим коммит в графе веток и открываем изменения файла.
 
-На иллюстрациях вымышленные данные. Для координации нужен `chain`, для Telegram нужен `workflow-chat`. Оба ставятся отдельно. Поиск, редактор и история Git работают и без них.
+На иллюстрациях вымышленные данные. Для координации нужен `chain`, для Telegram нужен `workflow-chat`. Оба входят в [Full Setup](FULL-SETUP.md). Поиск, редактор и история Git работают и без них.
 
 ## Как открыть
 
-Сначала проверьте совпадения в профиле. Перенесите только новые папки из mods/ и файл layouts/herdr-workflow.json, если его еще нет. Выберите herdr-workflow (layout.switch).
+Для полной установки следуйте [инструкции](FULL-SETUP.md). Для установки одной раскладки сначала проверьте совпадения в профиле. Перенесите только новые папки из mods/ и файл layouts/herdr-workflow.json, если его еще нет. Выберите herdr-workflow (layout.switch).
 
 ## Моды
 

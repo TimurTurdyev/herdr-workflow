@@ -1,0 +1,20 @@
+#!/bin/sh
+# git for lazygit opened from Herdr: lazygit has paths that skip the user's hooks (the ? menu, stash), refuse them.
+for arg in "$@"; do
+  if [ "$arg" = "--no-verify" ]; then
+    echo "Refused: git with --no-verify would skip your hooks, and lazygit from Herdr keeps them on." >&2
+    exit 1
+  fi
+done
+# The real git is the next one in PATH: drop every folder whose git is this script.
+case $0 in */*) me=$0 ;; *) me=$(command -v -- "$0") ;; esac
+rest=
+set -f
+IFS=:
+for dir in $PATH; do
+  if [ -n "$dir" ] && ! [ "$dir/git" -ef "$me" ]; then rest=${rest:+$rest:}$dir; fi
+done
+unset IFS
+PATH=$rest
+export PATH
+exec git "$@"

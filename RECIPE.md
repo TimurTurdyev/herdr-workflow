@@ -36,7 +36,7 @@ Use [the layout](layouts/herdr-workflow.json) and [the inventory](manifest.json)
 - Stack files and git with `bare` enabled, usage with the panel role and search with a return target of files in the right panel. Keep zero-width handlers for Git code navigation, search keys and privacy. The search handler must show the correct stack child.
 - Open editor, goto, diff, agents, keys and preferences through their respective commands and overlays. Telegram uses a project tab and a separate menu launcher. Telegram-chats is the legacy dialog.
 - Read spaces, panes, terminals, agents and shared settings through Herdr. Use `pane.focus` or `terminal.peek` on agent selection, `mod.open` for dialogs and `tab.new` for tabs. Keep the packaged SVG assets with the mods. Retain the upstream notices and the licenses for file icons and navigation.
-- Use Git, ripgrep, Node.js, Python 3.11+, Perl and hc on macOS. Weekly CLI quota measurement uses tmux. Team roles and assignment history use the external `chain` helper. The Telegram tab uses an external `workflow-chat` installation. Neither helper ships with this layout.
+- Use Git, ripgrep, Node.js, Python 3.11+, Perl and hc on macOS. Weekly CLI quota measurement uses tmux. Team roles and assignment history use the external `chain` helper. The Telegram tab uses an external `workflow-chat` installation. Both helpers ship in [Full Setup](FULL-SETUP.md). Layout-only packages require separate installations.
 
 ## Watch out
 
