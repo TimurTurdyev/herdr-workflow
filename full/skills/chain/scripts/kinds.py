@@ -511,12 +511,51 @@ def usage_left(usage: dict | None, now: float) -> int | None:
 
 # --- Codex ---
 
-CODEX_TRUST = ("do you trust the files in this folder", "trust this folder", "allow codex to work in this folder")
+# The last one is the "Open restricted" screen of a folder saved as untrusted.
+CODEX_TRUST = ("do you trust the files in this folder", "trust this folder", "allow codex to work in this folder",
+               "from untrusted folders stay disabled")
 CODEX_LOGIN = ("sign in with chatgpt", "please log in", "codex login")
 CODEX_LIMIT = re.compile("you(?:'|\u2019)ve hit your usage limit", re.IGNORECASE)
 CODEX_AGAIN = re.compile(r"try again at (?:([A-Z][a-z]{2})[a-z]* (\d{1,2})(?:st|nd|rd|th)?,? (\d{4}),? )?"
                          r"(\d{1,2}):(\d{2})\s*([AP]M)?", re.IGNORECASE)
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+
+def codex_checkout(folder: Path) -> tuple[Path | None, Path | None]:
+    """The nearest git checkout and the repository its trust is saved for: the main one for a worktree."""
+    for root in (folder, *folder.parents):
+        git = root / ".git"
+        if git.is_dir() and (git / "HEAD").exists():
+            return root, root
+        if not git.is_file():
+            continue
+        try:
+            link = Path(os.path.realpath(root / git.read_text().strip().removeprefix("gitdir:").strip()))
+            back = Path(os.path.realpath(link / (link / "gitdir").read_text().strip()))
+        except (OSError, ValueError):
+            return root, None
+        common = link.parent.parent
+        owned = link.parent.name == "worktrees" and back == git and os.path.realpath(common.parent / ".git") == str(common)
+        return root, common.parent if owned else None
+    return None, None
+
+
+def codex_opens(levels: dict[str, str], folder: str, codex_home: Path) -> bool:
+    """Codex opens the folder without its trust screen: the rule of its own startup (0.180.0).
+
+    Trust is not inherited from a plain parent folder, and a folder outside git with no `.codex` is not asked about."""
+    cwd = Path(os.path.realpath(folder))
+    saved = levels.get(str(cwd)) or levels.get(folder)
+    if saved:
+        return saved == "trusted"
+    root, repo = codex_checkout(cwd)
+    top = root or cwd
+    shared = levels.get(str(top)) or levels.get(str(repo))
+    dirs = [d for d in (cwd, *cwd.parents) if d == top or top in d.parents]
+    layers = [d for d in dirs if (d / ".codex").is_dir() and os.path.realpath(d / ".codex") != os.path.realpath(codex_home)]
+    if layers:
+        return all((levels.get(str(d)) or shared) == "trusted" for d in layers)
+    return shared == "trusted" if shared else root is None
 
 
 def codex_reset(text: str, windows: dict, now: float) -> tuple[str, int | None]:
@@ -662,16 +701,11 @@ class Codex(Kind):
             config = tomllib.loads((self.config_dir(entry) / "config.toml").read_text())
         except (OSError, UnicodeError, tomllib.TOMLDecodeError):
             return False
-        projects = config.get("projects")
+        projects = config.get("projects", {})
         if not isinstance(projects, dict):
             return False
-        levels = {os.path.realpath(k): v["trust_level"] for k, v in projects.items()
-                  if os.path.isabs(k) and isinstance(v, dict) and "trust_level" in v}
-        path = Path(folder).resolve()
-        for parent in (path, *path.parents):
-            if parent != HOME.resolve() and str(parent) in levels:
-                return levels[str(parent)] == "trusted"
-        return False
+        levels = {k: v["trust_level"] for k, v in projects.items() if isinstance(v, dict) and v.get("trust_level")}
+        return codex_opens(levels, folder, self.config_dir(entry))
 
     def login(self, entry: dict, now: float) -> tuple[str | None, str | None]:
         # Codex prints the login status to stderr.

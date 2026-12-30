@@ -13,8 +13,30 @@ import tempfile
 import time
 
 
+WEEK_MS = 7 * 86400 * 1000
+SAME_RESET_MS = 3600 * 1000
+KEPT = 400
+
+
 class Unavailable(Exception):
     pass
+
+
+# The readings of the sample's week as [at, pct], the sample last: another week's are dropped.
+def week_samples(previous, sample):
+    old = previous.get("sample") if isinstance(previous, dict) else None
+    kept = []
+    if isinstance(old, dict) and isinstance(old.get("reset"), int) and abs(old["reset"] - sample["reset"]) <= SAME_RESET_MS:
+        listed = previous.get("samples")
+        if not isinstance(listed, list):
+            listed = [[old.get("at"), old.get("pct")]]
+        for x in listed:
+            if not (isinstance(x, list) and len(x) == 2 and all(type(v) is int for v in x)):
+                continue
+            if sample["reset"] - WEEK_MS < x[0] < sample["at"] and 0 <= x[1] <= 100:
+                kept.append(x)
+    kept.sort()
+    return (kept + [[sample["at"], sample["pct"]]])[-KEPT:]
 
 
 def reading(screen, now):
@@ -152,12 +174,17 @@ def main():
             previous = json.loads(cache.read_text())
         except (OSError, ValueError):
             previous = {}
+        if not isinstance(previous, dict):
+            previous = {}
         try:
             grok = binary("grok", [Path.home() / ".grok/bin/grok"])
             tmux = binary("tmux", ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"])
-            report = {"sample": measure(grok, tmux)}
+            sample = measure(grok, tmux)
+            report = {"sample": sample, "samples": week_samples(previous, sample)}
         except (Unavailable, OSError, subprocess.SubprocessError) as error:
             report = {"sample": previous.get("sample"), "error": str(error)}
+            if isinstance(previous.get("samples"), list):
+                report["samples"] = previous["samples"]
         report["checked"] = int(time.time() * 1000)
         with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as out:
             json.dump(report, out, ensure_ascii=False)

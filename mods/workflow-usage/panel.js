@@ -369,7 +369,8 @@ export default class Panel {
 
   projects(v) {
     const { t, w, host, now } = v;
-    const accounts = host.rows.map((r) => ({ r, split: split(host.snap?.weeks?.[r.key], now) })).filter((x) => x.split);
+    // Grok's week has a chart, but its points are not put on projects here.
+    const accounts = host.rows.filter((r) => r.key !== "grok").map((r) => ({ r, split: split(host.snap?.weeks?.[r.key], now) })).filter((x) => x.split);
     if (!accounts.length) return [this.note(v, host.busy && !host.snap ? w.collecting : w.noProjects)];
     const { r, split: s } = accounts.find((x) => x.r.key === this.account) ?? accounts.find((x) => x.r.key === this.selected) ?? accounts[0];
     const out = [];

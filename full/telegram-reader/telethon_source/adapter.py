@@ -238,8 +238,6 @@ def _photo(media):
 
 
 def _file(rec, msg, media):
-    if rec.get("fwd_from"):
-        return None
     kind = rec.get("attachment", {}).get("kind")
     if media and kind == "photo":
         return _photo(msg.media)
@@ -259,9 +257,8 @@ def _archive_record(rec, msg, media=False):
     if file:
         obj, size, name, thumb = file
         key = _digest([obj.id, size, name] if not thumb else ["photo", obj.id, size, thumb])
-    text = None if rec.get("fwd_from") else msg.message
     signature = _digest([rec["chat_id"], rec["id"], rec["date"], rec["author"]["id"], edit,
-                         text, rec.get("reply_to"), bool(rec.get("fwd_from")), rec.get("attachment"), key])
+                         msg.message, rec.get("reply_to"), bool(rec.get("fwd_from")), rec.get("attachment"), key])
     return dict(rec, edit=edit, document=key, signature=signature)
 
 
@@ -383,11 +380,10 @@ class TelethonSource:
         if who is None:
             return None
         rec = {"chat_id": d.id, "id": m.id, "date": ms(m.date), "author": {"id": who[0], "name": who[1]}}
+        rec["text"] = cut(m.message, MAX_TEXT) if isinstance(m.message, str) and m.message else None
+        # Where a forward came from stays closed: only the fact goes out.
         if m.fwd_from is not None:
-            rec["fwd_from"] = True
-            rec["text"] = None
-        else:
-            rec["text"] = cut(m.message, MAX_TEXT) if isinstance(m.message, str) and m.message else None
+            rec["fwd_from"] = rec["fwd_content"] = True
         r = m.reply_to
         if (isinstance(r, types.MessageReplyHeader) and r.reply_to_msg_id and r.reply_from is None and not r.reply_to_scheduled
                 and (r.reply_to_peer_id is None or marked(r.reply_to_peer_id) == int(d.id))):
@@ -513,7 +509,9 @@ class TelethonSource:
 
         rec, msg = await original()
         doc, size, name, thumb = _file(rec, msg, self.export_chat is not None)
-        result = {"status": "unavailable"}
+        result = {"status": "unavailable", "reason": "refused" if name else "name"}
+        if name and size > 0 and doc.dc_id > 0 and doc.dc_id != self.client.session.dc_id:
+            result["reason"] = "other_dc"
         if not (0 <= offset < max(size, 1) and (hashes or offset % CHUNK == 0) and 0 < maximum <= 256 * CHUNK):
             raise Confused()
         if hashes and self.export_chat != chat:

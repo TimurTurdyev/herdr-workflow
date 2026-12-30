@@ -21,6 +21,7 @@ HELP = """Из корня проекта, после выбора папки х�
   workflow-chat без аргументов или menu - управление чатами в терминале
   root - показать папку проекта
   setup | start | stop | forget
+  reauth                          повторный вход в тот же аккаунт с сохранением привязок
   panel --json
   inbox [NAME TAG [BEFORE]]        список или страница локальных сообщений
   inbox NAME TAG --find TEXT|--date YYYY-MM-DD [BEFORE]
@@ -39,7 +40,8 @@ HELP = """Из корня проекта, после выбора папки х�
   info NAME
   share NAME
   recent NAME [--limit N]
-  sync NAME [--full | --tail] [--quota-mib N]
+  sync NAME [--full | --tail | --forwards] [--quota-mib N]
+                                   --forwards: только содержимое ранее пропущенных пересылок
   import NAME --account-id ID [--apply] [--quota-mib N] FILE...
   jsonl NAME
   md NAME [--days N] [--limit N]   Markdown из местной копии в stdout
@@ -49,7 +51,8 @@ NAME: до 24 символов a-z, 0-9, _ и -, начинать с буквы 
 Лимит сообщений от 1 до 100. Вход в Telegram через setup или временно через share."""
 
 FLAGS = {"bind": (), "revoke": (), "info": (), "share": (), "hide": (), "restore": (), "recent": ("--limit",),
-         "sync": ("--full", "--tail", "--quota-mib"), "read": ("--limit", "--query")}
+         "sync": ("--full", "--tail", "--forwards", "--quota-mib"), "read": ("--limit", "--query")}
+MODES = {"--full", "--tail", "--forwards"}
 NAME = r"[a-z0-9][a-z0-9_-]{0,23}"
 STATES = {"idle": "обход завершен", "partial": "продолжить загрузку", "unstarted": "нет сохраненных страниц",
           "busy": "занят", "unavailable": "недоступен", "hidden": "убран", "linked": "подключен, копии нет"}
@@ -65,8 +68,8 @@ def options(action, args):
         if flag not in allowed:
             raise ValueError()
         allowed.remove(flag)
-        if flag in ("--full", "--tail"):
-            if eq or "--full" in result or "--tail" in result:
+        if flag in MODES:
+            if eq or not MODES.isdisjoint(result):
                 raise ValueError()
             result.append(flag)
             continue
@@ -366,11 +369,13 @@ def main(args):
     if args == ["version"]:
         print("workflow-chat 2")
         return
-    if len(args) == 1 and args[0] in ("setup", "start", "stop", "forget"):
+    if len(args) == 1 and args[0] in ("setup", "reauth", "start", "stop", "forget"):
         from mac_service import manage
         try:
             manage(args[0])
         except (Exception, KeyboardInterrupt):
+            if args[0] == "reauth":
+                sys.exit("Повторный вход прерван. Проверьте службу и Связку ключей. Не пересылайте данные входа.")
             sys.exit("Проверьте Связку ключей и службу. Повторите setup в личном Terminal. Не пересылайте данные входа.")
         return
     if args == ["panel", "--json"]:

@@ -1,7 +1,7 @@
 {
   "name": "herdr-workflow",
   "title": "Полная раскладка",
-  "commit": "42b49c2e962ac36d77712cdf3536f045c1a5d286",
+  "commit": "69b222dd61779eddd41a5e34517cfff73ff880eb",
   "license": "Apache-2.0",
   "entry": "Сначала проверьте совпадения в профиле. Перенесите только новые папки из mods/ и файл layouts/herdr-workflow.json, если его еще нет. Выберите herdr-workflow (layout.switch).",
   "mods": [

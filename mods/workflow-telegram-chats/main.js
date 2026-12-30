@@ -103,8 +103,9 @@ export default class Telegram extends View {
     }
     if (c.service === "expired") {
       return box.child(line(say("Telegram завершил сеанс.", "Your Telegram session has ended."), t.foreground))
-        .child(line(say("В личном Terminal выполните workflow-chat forget, затем workflow-chat setup. Это отзовет доступ ко всем чатам. Копии сохранятся, чаты потребуется выбрать заново.",
-          "Run workflow-chat forget, then workflow-chat setup in a private Terminal. This revokes all access. Archives stay on disk. Select your chats again."), t.muted));
+        .child(line(say("В личном Terminal выполните workflow-chat reauth. Войдите в тот же аккаунт, чтобы сохранить привязки чатов. Код и пароль вводите только в Terminal.",
+          "Run workflow-chat reauth in your private Terminal. Sign in to the same account to keep your chat links. Enter the code and password only in Terminal."), t.muted))
+        .child(copy());
     }
     if (c.service === "locked") {
       return box.child(line(say("Проверьте сохраненный вход", "Sign in again"), t.foreground))

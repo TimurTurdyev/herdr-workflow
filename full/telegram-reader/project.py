@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import base64
+import errno
 import fcntl
 import hashlib
 import json
@@ -13,10 +14,11 @@ import sqlite3
 import stat
 import sys
 import tempfile
+from collections import Counter
 from contextlib import contextmanager, closing, ExitStack, nullcontext
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from project_link import BACKGROUND, connect, frame, project_name, receive, require
+from project_link import BACKGROUND, BATCH, connect, frame, project_name, receive, require
 
 MIB = 1024**2
 RESERVE = 512 * MIB
@@ -38,6 +40,11 @@ def has_desktop(db):
 
 class NoSpace(Exception):
     pass
+
+
+# A forward saved by a version that did not read what was forwarded.
+def hollow(row):
+    return bool(row.get("fwd_from")) and not row.get("fwd_content")
 
 
 def plain(path):
@@ -113,6 +120,10 @@ def checked(path, digest, size):
 
 
 class ServiceBusy(ValueError):
+    pass
+
+
+class RecentUnavailable(Exception):
     pass
 
 
@@ -210,7 +221,7 @@ class Files:
             while True:
                 part = await call({"file": row["id"], "offset": offset})
                 if part["status"] in ("changed", "too_large", "unavailable"):
-                    return {"status": part["status"]}
+                    return {key: part[key] for key in ("status", "reason") if key in part}
                 if not offset:
                     size, name = part["size"], part["name"]
                     require(type(size) is int and 0 < size <= self.maximum and isinstance(name, str))
@@ -237,10 +248,148 @@ class Files:
         return {"status": "saved", "name": name, "size": size, "sha256": sha}
 
 
-async def sync(db, folder, args, call):
+SKIPS = {
+    "kind": "стикеры, GIF и другие без файла",
+    "off": "загрузка файлов выключена",
+    "forward": "пересланные, служба чтения старой версии",
+    "too_large": "больше предела",
+    "changed": "изменились во время загрузки",
+    "other_dc": "в другом дата-центре Telegram",
+    "name": "с недопустимым именем",
+    "refused": "Telegram не отдал",
+}
+
+
+def skip_reason(row, maximum):
+    file = row.get("file")
+    if file:
+        status = file["status"]
+        if status == "saved":
+            return None
+        reason = file.get("reason", "refused") if status == "unavailable" else status
+        return reason if reason in SKIPS else "refused"
+    if not row.get("attachment"):
+        return None
+    if hollow(row):
+        return "forward"
+    return "kind" if maximum else "off"
+
+
+class Intake:
+    def __init__(self, db, files, call, info):
+        self.db, self.files, self.call = db, files, call
+        self.maximum = info["maximum"]
+        self.reuse = info.get("hashes") == 1 and has_desktop(db)
+        self.added = self.updated = self.conflicts = 0
+        self.skipped = Counter()
+
+    def saved(self, mid):
+        item = self.db.execute("SELECT data FROM messages WHERE id=?", (mid,)).fetchone()
+        return json.loads(item[0]) if item else {}
+
+    async def take(self, row):
+        require(fingerprint(row["signature"]))
+        old = self.saved(row["id"])
+        if not old:
+            self.added += 1
+        elif old["signature"] != row["signature"]:
+            # The old signature did not cover the content, so the same edit time is no conflict here.
+            opened = (hollow(old) and not hollow(row) and row["edit"] == old["edit"] and row["date"] == old["date"] and
+                      row["author"]["id"] == old["author"]["id"])
+            if row["edit"] <= old["edit"] and not opened:
+                self.conflicts += 1
+                return False
+            self.updated += 1
+        if not self.maximum and old.get("signature") == row["signature"] and "file" in old:
+            row.update(document=old["document"], file=old["file"])
+        elif row["document"]:
+            require(self.maximum and fingerprint(row["document"]))
+            row["file"] = await self.files.get(row, old, self.call, self.candidates(row["id"]))
+        reason = skip_reason(row, self.maximum)
+        if reason:
+            self.skipped[reason] += 1
+        return True
+
+    def candidates(self, mid):
+        if not self.reuse:
+            return []
+        from desktop import versions
+        found = {}
+        for record in versions(self.db, mid, True):
+            file = record.get("file", {})
+            if file.get("status") == "local":
+                found.setdefault(file["sha256"], file)
+        return list(found.values())
+
+    def store(self, rows):
+        self.db.executemany("INSERT OR REPLACE INTO messages VALUES(?,?)",
+                            [(row["id"], json.dumps(row, ensure_ascii=False)) for row in rows])
+
+    def losses(self):
+        total = self.skipped.total()
+        parts = "; ".join(f"{SKIPS[key]}: {n}" for key, n in self.skipped.most_common())
+        return f"пропущено вложений {total}" + (f" ({parts})" if total else "")
+
+
+def unread(db, retry=False):
+    sql = "SELECT id FROM messages WHERE data->>'$.fwd_from' AND (data->>'$.fwd_content' IS NULL"
+    if retry:
+        sql += (" OR data->>'$.file.status' IN ('unavailable', 'changed')"
+                " AND data->>'$.file.reason' IS NOT 'gone'")
+    return [mid for mid, in db.execute(sql + ") ORDER BY id DESC")]
+
+
+async def begin(args, call):
     info = await call({"project": args.project})
+    require(fingerprint(info["scope"]) and type(info["maximum"]) is int and 0 <= info["maximum"] <= 256*MIB)
+    if info.get("forwards") != 1:
+        print("Служба чтения старой версии: содержимое пересылок не приходит. "
+              "Выполните workflow-chat stop, затем workflow-chat start.", flush=True)
+    return info
+
+
+async def fill_forwards(db, folder, args, call):
+    info = await begin(args, call)
+    state, = db.execute("SELECT * FROM progress LIMIT 2")
+    check_progress(state)
+    require(state[0] == info["scope"])
+    if info.get("forwards") != 1:
+        raise ValueError()
+    waiting = unread(db, retry=info["maximum"] > 0)
+    intake = Intake(db, Files(folder, info["maximum"], args.quota_mib * MIB), call, info)
+    filled = gone = 0
+    if not waiting:
+        print("Все пересылки архива уже с содержимым.")
+    for start in range(0, len(waiting), BATCH):
+        ids = waiting[start:start+BATCH]
+        rows = (await call({"ids": ids}))["messages"]
+        require(isinstance(rows, list) and len({row["id"] for row in rows}) == len(rows))
+        require({row["id"] for row in rows} <= set(ids))
+        accepted = []
+        for row in rows:
+            old = intake.saved(row["id"])
+            if await intake.take(row):
+                accepted.append(row)
+                filled += hollow(old) or row.get("file", {}).get("status") == "saved"
+        for mid in set(ids) - {row["id"] for row in rows}:
+            old = intake.saved(mid)
+            accepted.append(dict(old, fwd_content=False) if hollow(old) else
+                            dict(old, file={"status": "unavailable", "reason": "gone"}))
+            gone += 1
+        if shutil.disk_usage(folder).free <= RESERVE:
+            raise NoSpace()
+        with db:
+            intake.store(accepted)
+        print(f"Пересылок проверено {start + len(ids)} из {len(waiting)}, дополнено {filled}, {intake.losses()}.", flush=True)
+    if gone:
+        print(f"Telegram больше не отдает {gone}: удалены или защищены.")
+    if intake.conflicts:
+        print(f"Спорных версий {intake.conflicts}. Оставил прежние сообщения.")
+
+
+async def sync(db, folder, args, call):
+    info = await begin(args, call)
     scope, maximum = info["scope"], info["maximum"]
-    require(fingerprint(scope) and type(maximum) is int and 0 <= maximum <= 256*MIB)
     state = db.execute("SELECT scope, head, stop, top, cursor FROM progress").fetchall()
     if state:
         (prior, head, stop, top, cursor), = state
@@ -257,9 +406,8 @@ async def sync(db, folder, args, call):
         require(stop > 0)
         cursor = None
         top = stop
-    files = Files(folder, maximum, args.quota_mib * MIB)
-    reuse = info.get("hashes") == 1 and has_desktop(db)
-    pages = added = updated = skipped = conflicts = 0
+    intake = Intake(db, Files(folder, maximum, args.quota_mib * MIB), call, info)
+    pages = 0
     resume = cursor is not None
     if not resume and not tail:
         stop = 0 if args.full else head
@@ -272,36 +420,7 @@ async def sync(db, folder, args, call):
         require(ids == sorted(set(ids)) and all(type(i) is int and 0 < i < (cursor or 2**31) for i in ids))
         require(after is None or all(i >= after for i in ids))
         top = max([top, *ids])
-        accepted = []
-        for row in rows:
-            if tail and row["id"] <= stop:
-                continue
-            require(fingerprint(row["signature"]))
-            item = db.execute("SELECT data FROM messages WHERE id=?", (row["id"],)).fetchone()
-            old = json.loads(item[0]) if item else {}
-            if not old:
-                added += 1
-            elif old["signature"] != row["signature"]:
-                if row["edit"] <= old["edit"]:
-                    conflicts += 1
-                    continue
-                updated += 1
-            accepted.append(row)
-            if not maximum and old.get("signature") == row["signature"] and "file" in old:
-                row.update(document=old["document"], file=old["file"])
-            elif row["document"]:
-                require(maximum and fingerprint(row["document"]))
-                candidates = []
-                if reuse:
-                    from desktop import versions
-                    seen = set()
-                    for record in versions(db, row["id"], True):
-                        file = record.get("file", {})
-                        if file.get("status") == "local" and file["sha256"] not in seen:
-                            seen.add(file["sha256"])
-                            candidates.append(file)
-                row["file"] = await files.get(row, old, call, candidates)
-                skipped += row["file"]["status"] != "saved"
+        accepted = [row for row in rows if not (tail and row["id"] <= stop) and await intake.take(row)]
         done = after is None or after <= stop or any(i <= stop for i in ids)
         if done:
             if tail and saved[3] is not None:
@@ -311,25 +430,29 @@ async def sync(db, folder, args, call):
         if shutil.disk_usage(folder).free <= RESERVE:
             raise NoSpace()
         with db:
-            db.executemany("INSERT OR REPLACE INTO messages VALUES(?,?)",
-                           [(row["id"], json.dumps(row, ensure_ascii=False)) for row in accepted])
+            intake.store(accepted)
             # An interrupted tail must restart from the same boundary, even with newer rows on disk.
             if not tail or done:
                 db.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?,?,?)", (scope, head, stop, top, after))
         pages += 1
-        print(f"Страниц {pages}, новых сообщений {added}, правок {updated}, пропущено вложений {skipped}.", flush=True)
+        print(f"Страниц {pages}, новых сообщений {intake.added}, правок {intake.updated}, {intake.losses()}.", flush=True)
         cursor = after
         if done:
             if not resume:
                 break
             resume = False
             stop = 0 if args.full else head
-    if conflicts:
-        print(f"Спорных версий {conflicts}. Оставил прежние сообщения. Для повторной проверки используйте --full.")
+    if intake.conflicts:
+        print(f"Спорных версий {intake.conflicts}. Оставил прежние сообщения. Для повторной проверки используйте --full.")
     if tail:
         print("Свежие сообщения сохранены. Для продолжения старой загрузки используйте sync без --tail.")
     else:
-        print("Обход завершен. Ограничения источника и пропуски возможны.")
+        print("Обход завершен. Защищенные, исчезающие и ограниченные сообщения не сохраняются и в счет не входят.")
+    left = len(unread(db))
+    if left:
+        name, linked = re.subn("-[0-9a-f]{32}$", "", args.project)
+        command = f"workflow-chat sync {name} --forwards" if linked else "sync с ключом --forwards"
+        print(f"В архиве пересылок без содержимого {left}. Догрузить только их: {command}")
 
 
 def check_progress(row):
@@ -384,6 +507,8 @@ def recent_lines(page, limit):
             reply = row["reply_to"]
             require(reply["chat_id"] == row["chat_id"] and type(reply["id"]) is int and 0 < reply["id"] < 2**31)
             item["reply_to"] = {"id": reply["id"]}
+        if row.get("fwd_from"):
+            item["forwarded"] = True
         line = json.dumps(item, ensure_ascii=False)
         lines.append(line if line.isprintable() else json.dumps(item, ensure_ascii=True))
         previous = mid
@@ -419,7 +544,16 @@ async def main(args, expected_serial=None, *, on_lock=None):
     owner = pwd.getpwnam(args.owner).pw_uid if args.owner else os.getuid()
     background = getattr(args, "background", False)
     require(not background or not args.owner)
-    reader, writer = await connect(owner, BACKGROUND if background else args.project)
+    try:
+        reader, writer = await connect(owner, BACKGROUND if background else args.project)
+    except PermissionError as exc:
+        if args.action != "recent":
+            raise
+        code = errno.errorcode.get(exc.errno, "PermissionError")
+        raise RecentUnavailable(
+            f"Система запретила подключение к локальному сокету службы ({code}). "
+            "Свежие сообщения не получены. Проверьте ограничения среды запуска."
+        ) from None
     try:
         async def call(msg):
             return await request(reader, writer, msg)
@@ -432,7 +566,8 @@ async def main(args, expected_serial=None, *, on_lock=None):
             require(link and await call({"read": args.project, "serial": link["serial"]}) == {"ready": True})
         if args.action == "recent":
             return await recent(args, call)
-        create = getattr(args, "create", not getattr(args, "tail", False))
+        forwards = getattr(args, "forwards", False)
+        create = getattr(args, "create", not (forwards or getattr(args, "tail", False)))
         with ExitStack() as stack:
             # Do not leave an empty writer behind if access was revoked during the handshake.
             first = background and create and on_lock is not None
@@ -440,7 +575,7 @@ async def main(args, expected_serial=None, *, on_lock=None):
                 if first:
                     on_lock(archive_path(args.dest, args.project))
                 folder, db = stack.enter_context(archive(args.dest, args.project, create, on_lock=on_lock))
-            await sync(db, folder, args, call)
+            await (fill_forwards if forwards else sync)(db, folder, args, call)
     finally:
         writer.close()
         await writer.wait_closed()
@@ -457,12 +592,13 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--full", action="store_true")
     modes.add_argument("--tail", action="store_true")
+    modes.add_argument("--forwards", action="store_true")
     parser.add_argument("--quota-mib", type=int)
     parser.add_argument("--query")
     parser.add_argument("--limit", type=int)
     options = parser.parse_args()
-    if options.tail and options.action != "sync":
-        parser.error("--tail только для sync")
+    if (options.tail or options.forwards) and options.action != "sync":
+        parser.error("--tail и --forwards только для sync")
     if options.action == "recent" and (options.full or options.query is not None or options.quota_mib is not None):
         parser.error("recent принимает только --owner и --limit")
     if options.limit is None:
@@ -476,6 +612,8 @@ if __name__ == "__main__":
     except NoSpace:
         print("Недостаточно места или исчерпана квота. Освободите место или увеличьте --quota-mib и повторите команду.", file=sys.stderr)
         sys.exit(1)
+    except RecentUnavailable as exc:
+        sys.exit(str(exc))
     except (Exception, KeyboardInterrupt):
         if options.action == "recent":
             sys.exit("Просмотр прерван. Проверьте службу, проект и доступ к копии.")

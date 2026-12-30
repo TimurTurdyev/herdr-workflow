@@ -1,4 +1,4 @@
-# Herdr Workflow | Full Setup
+# Herdr Workflow v0.3.0 | Full Setup
 
 Use this archive for a new local Herdr profile on macOS. It includes the layout, 21 mods, Chain, the Telegram reader, the `chain` and `telegram-project` skills, and the status adapter. [Individual components](INSTALL.md) are available for existing layouts.
 
@@ -20,6 +20,13 @@ For a preview replace `--install` with `--check`. The check lists missing tools 
 - `--project` creates a private `.herdr-workflow` in the selected folder and connects that folder in a fresh Chain configuration. If omitted, or if you already have Chain settings, choose the project in Accounts. For Telegram, prepare the folder with `--project` before connecting chats.
 
 The installer targets the default profile under `~/.config/herdr-app`. It verifies the archive inventory, preserves identical files and refuses conflicts. Resolve conflicts yourself before retrying. An interrupted install can leave files already written and private staging files under `~/.local/share/herdr-workflow`. Run the same command again with the same archive. Keep the Python used by uv installed.
+
+## Upgrade from v0.2.0
+
+1. Quit Herdr and finish any running Chain tasks. If you use the Telegram service, run `workflow-chat stop` in your private Terminal. Keep the v0.2.0 archive and make a private backup outside the install directories.
+2. Unpack v0.3.0 in a new folder. Run `sh setup.sh --check` with the same project and options used for the previous install. The installer reports the first conflicting path. Before moving a file, compare it with its v0.2.0 original. Save a separate copy of any local edits.
+3. Move each conflicting release file to your backup, preserving its relative path. Repeat the check until it passes. Changed files can be in `~/.config/herdr-app/mods`, `~/.agents/skills/chain/scripts` and `~/.local/share/herdr-workflow/telegram-reader`. Keep your Herdr settings, editor settings, Chain configuration, Python runtime, project folders, `~/.workflow-chat`, LaunchAgent and Keychain entries in place. If you see a conflict in your own configuration, resolve it before continuing.
+4. Run the same command with `--install`. Repeat the check. Review local code edits against the new files before applying them. If you stopped the service, run `workflow-chat start`. Existing chat bindings and project archives carry over. If Telegram asks for a fresh login, use `workflow-chat reauth` in your private Terminal and sign in to the same account.
 
 ## First task
 

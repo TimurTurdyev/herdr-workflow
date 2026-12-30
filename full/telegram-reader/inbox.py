@@ -98,8 +98,6 @@ def serial_for(key):
 
 
 def attachment(row, folder):
-    if row["fwd_from"]:
-        return None, "none"
     missing = None
     for file in (row["file"], *row.get("desktop_files", [])):
         if file["status"] == "none":
@@ -116,8 +114,6 @@ def attachment(row, folder):
 
 
 def visible(row):
-    if row["fwd_from"]:
-        return "", "", False
     author = (row["author"] or {}).get("name") or ""
     raw = row["text"] or row["action"] or ""
     require(isinstance(raw, str) and isinstance(author, str))
@@ -136,6 +132,7 @@ def message(row, folder):
         name = short(base, 180) or "..."
     return dict(id=positive(row["id"], 2**31), day=when.date().isoformat(), time=when.strftime("%H:%M"),
                 author=author, text=text, attachment=name, service=service, truncated=truncated,
+                forwarded=bool(row["fwd_from"]),
                 file_state=status, file_source=file["status"] if status == "ready" else None,
                 can_reply=bool(row["source"] == "telegram" and row["type"] == "message" and text.strip() and not row["fwd_from"]))
 

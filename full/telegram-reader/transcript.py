@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from desktop import database, merged_rows, with_paths
+from project import hollow
 from project_link import require
 
 
@@ -71,6 +72,8 @@ def message(row, selected, when):
     mid = row["id"]
     who = "Служебное событие" if row["type"] == "service" else author(row)
     notes = []
+    if row["fwd_from"]:
+        notes.append("переслано")
     if row["source"] == "desktop":
         notes.append("Desktop")
     if row["conflict"]:
@@ -91,8 +94,8 @@ def message(row, selected, when):
     if text:
         for line in text.splitlines():
             print("> " + literal(line) if line else ">")
-    elif row["fwd_from"]:
-        print("> Пересланное сообщение скрыто")
+    elif hollow(row):
+        print("> Содержимое пересылки не загружено")
     attachment(row["file"])
     for file in row.get("desktop_files", []):
         attachment(file)
@@ -104,8 +107,8 @@ def preview_line(row):
     text = short(row["text"] or row.get("action") or "", 240)
     if text:
         parts.append(text)
-    elif row["fwd_from"]:
-        parts.append("Пересланное сообщение скрыто")
+    elif hollow(row):
+        parts.append("Содержимое пересылки не загружено")
     files = [f for f in (row["file"], *row.get("desktop_files", [])) if f["status"] != "none"]
     stored = next((f for f in files if f["status"] in ("saved", "local")), None)
     if stored:

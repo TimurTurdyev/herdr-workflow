@@ -438,6 +438,7 @@ def decision(folder, spec, role, level, category, programs, explicit=None, skip=
         legacy["profile"] = pref
     fallback = configured(next((g for g in groups if g != primary), None))
     if not strict and preferred and chosen != pref:
+        notes = [n for n in notes if not n.startswith(f"{pref}: ")]
         notes.insert(0, f"{pref}: {preferred.get('out') or preferred.get('avoid') or 'вне текущего выбора'}")
     elif not strict and actual and primary and actual["provider"] != primary:
         notes = [f"{r['program']}: {r['out']}" for r in rows if team.provider(r) == primary and r["out"]] + notes

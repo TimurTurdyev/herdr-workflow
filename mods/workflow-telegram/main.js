@@ -43,7 +43,7 @@ const NOTICES = {
   fetched: ["{name}: загрузка завершена.", "{name}: download finished."],
   space: ["{name}: не хватает места на диске или исчерпана квота.", "{name}: out of disk space or quota."],
   service: ['{name}: служба Telegram не отвечает. Проверьте ее через "Управление".', "{name}: the Telegram service does not answer. Check it in Manage."],
-  stopped: ['{name}: загрузка не завершена. Проверьте доступ через "Управление" и повторите.', "{name}: download did not finish. Check access in Manage and try again."],
+  stopped: ["{name}: загрузка не завершена. В копии могут отсутствовать новые сообщения. Повторите загрузку.", "{name}: download did not finish. The copy may be missing new messages. Retry the download."],
   unknown: ["{name}: чем закончилась загрузка, неизвестно. Обновите список.", "{name}: no word on how the download ended. Refresh the list."],
   notStarted: ["{name}: загрузка не запустилась.", "{name}: the download did not start."],
   notFound: ["Поиск в {name} не удался. Возьмите запрос точнее или повторите позже.", "The search in {name} failed. Try a more exact query or repeat later."],
@@ -401,8 +401,8 @@ export default class TelegramInbox extends View {
   }
 
   requestable(r) {
-    const { busy } = this.inbox;
-    return readable(r) && Boolean(r.messages) && Boolean(busy.list || busy.page || this.inbox.current() === r.name);
+    const box = this.inbox;
+    return readable(r) && r.messages && (box.busy.list || box.busy.page || box.canRequest(r));
   }
 
   actions(t, r) {
@@ -412,13 +412,13 @@ export default class TelegramInbox extends View {
       bar.child(this.button(t, "fetch", r.mode === "tail" ? say("Забрать новое", "Get new messages") : say("Скачать историю", "Download history"), cx => box.fetch(cx, r), { primary: true }));
     }
     if (this.requestable(r)) {
-      bar.child(this.button(t, "request", box.copied === "last" ? say("Запрос скопирован", "Request copied") : say("Скопировать запрос агенту", "Copy request for an agent"), cx => {
-        if (box.current() === r.name) {
+      bar.child(this.button(t, "request", box.copied === "last" ? say("Запрос скопирован", "Request copied") : say("Скопировать запрос по сохраненным", "Copy request for saved messages"), cx => {
+        if (box.canRequest(r)) {
           cx.write_to_clipboard(request(r.name));
           box.copied = "last";
         }
         cx.notify();
-      }, { off: box.current() !== r.name }));
+      }, { off: !box.canRequest(r), tip: say("Скопировать запрос по последним 20 сохраненным сообщениям без загрузки из Telegram", "Copy a request for the last 20 saved messages without syncing Telegram") }));
     }
     if (this.importable(r)) bar.child(this.button(t, "import", say("Импорт Desktop", "Import Desktop"), cx => box.import(cx, r), { tip: say("Добавить в копию чата выгрузку из Telegram Desktop", "Add a Telegram Desktop export to the copy of this chat") }));
     return bar;
@@ -432,11 +432,18 @@ export default class TelegramInbox extends View {
   waiting(t, r) {
     const box = this.inbox, busy = box.running(r.name), dialog = box.dialog(r.name);
     if (!busy && !dialog) return null;
-    const words = busy ? say("Идет загрузка. Итог появится здесь.", "Downloading. The result will show here.")
+    const words = busy?.terminal ? say("Забираю новое. Вкладку Telegram можно закрыть.", "Getting new messages. You can close the Telegram tab.")
+      : busy ? say("Идет загрузка. Итог появится здесь.", "Downloading. The result will show here.")
       : dialog.kind === "import" ? say("Импорт идет в отдельных окнах. Итог появится здесь.", "The import goes on in its own windows. The result will show here.")
         : say("Ответ пишется в отдельном окне. Без вашего подтверждения он не уйдет.", "The reply is written in its own window. It is not sent until you confirm it.");
     const line = h_flex().w_full().gap(8).items_center().child(this.spinner(t)).child(div().flex_1().min_w(0).child(this.note(t, words)));
-    return busy?.visible ? line.child(this.button(t, "progress", say("Показать ход", "Show progress"), () => run("tab.select", { id: busy.id }))) : line;
+    if (busy?.terminal || busy?.visible) line.child(this.button(t, "progress", say("Показать ход", "Show progress"), () => {
+      if (box.look() && box.running(r.name) === busy) {
+        if (busy.terminal) run("terminal.peek", { terminal: busy.terminal });
+        else if (busy.visible) run("tab.select", { id: busy.id });
+      }
+    }));
+    return line;
   }
 
   chat(t, r) {
@@ -467,6 +474,9 @@ export default class TelegramInbox extends View {
           .child(this.button(t, "cancel", say("Отмена", "Cancel"), cx => { box.confirm = null; cx.notify(); })));
     }
     if ((r.mode && !waiting && !asked) || this.requestable(r) || this.importable(r)) head.child(this.actions(t, r));
+    if (r.mode === "tail" && !waiting && !box.copied && r.messages && !(box.notice?.key === "fetched" && box.notice.name === r.name)) {
+      head.child(this.note(t, say('Агент прочитает до 20 сообщений из копии. Для свежих нажмите "Забрать новое" и дождитесь завершения.', 'The agent reads up to 20 saved messages. For fresh ones, click "Get new messages" and wait for it to finish.'), t.dim));
+    }
     if (box.copied) head.child(this.note(t, say("Вставьте запрос агенту и допишите задачу.", "Paste it to an agent and add your task.")));
     if (r.state === "partial") head.child(this.note(t, say("История скачана не полностью, часть сообщений может отсутствовать.", "The history is not complete, some messages may be missing."), t.dim));
     if (!r.access) head.child(this.note(t, say("Чат не подключен, показана сохраненная копия.", "The chat is not connected, this is a saved copy."), t.dim));

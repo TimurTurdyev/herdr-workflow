@@ -9,7 +9,7 @@ from pathlib import Path
 
 from telethon import errors
 
-from project_link import address, frame, peer_uid, receive, require
+from project_link import BATCH, address, frame, peer_uid, receive, require
 from telethon_source.adapter import CHUNK, Closed, TelethonSource
 
 
@@ -105,20 +105,29 @@ class Share:
             except Exception:
                 raise ReadFailure("source") from None
 
+    def offer(self, page, docs):
+        docs.clear()
+        for row in page["messages"]:
+            require(row["chat_id"] == self.chat)
+            if self.maximum and row["document"]:
+                docs[row["id"]] = row["signature"], row["document"]
+            elif not self.maximum:
+                row["document"] = None
+        return page
+
     async def answer(self, request, writer, docs):
         if set(request) == {"before"}:
             before = request["before"]
             require(before is None or type(before) is int and 0 < before < 2**31)
             until = int(time.time() * 1000) + 1000
             page = await self.fetch(writer, lambda: self.src.archive_page(self.chat, 0, until, 100, before))
-            docs.clear()
-            for row in page["messages"]:
-                require(row["chat_id"] == self.chat)
-                if self.maximum and row["document"]:
-                    docs[row["id"]] = row["signature"], row["document"]
-                elif not self.maximum:
-                    row["document"] = None
-            return page
+            return self.offer(page, docs)
+        if set(request) == {"ids"}:
+            ids = request["ids"]
+            require(type(ids) is list and 0 < len(ids) <= BATCH and len(set(ids)) == len(ids))
+            require(all(type(mid) is int and 0 < mid < 2**31 for mid in ids))
+            page = await self.fetch(writer, lambda: self.src.verify(self.chat, ids))
+            return self.offer(page, docs)
         hashes = set(request) == {"hashes", "offset"}
         require((hashes or set(request) == {"file", "offset"}) and self.maximum)
         mid, offset = request["hashes" if hashes else "file"], request["offset"]
@@ -142,7 +151,7 @@ class Share:
     async def exchange(self, reader, writer):
         intro = await asyncio.wait_for(receive(reader, 512), 5)
         require(intro == {"project": self.project})
-        await self.send(writer, {"scope": self.scope, "maximum": self.maximum, "hashes": 1})
+        await self.send(writer, {"scope": self.scope, "maximum": self.maximum, "hashes": 1, "forwards": 1})
         docs = {}
         while True:
             req = await asyncio.wait_for(receive(reader, 512), 180)

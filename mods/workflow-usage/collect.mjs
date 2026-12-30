@@ -360,7 +360,7 @@ function registeredProject(cwd, wt) {
 }
 
 // Grok rewrites whole usage snapshots, including the turns inherited by a fork.
-function grokUsage(root, hostRows, wt, hourlyFrom) {
+function grokUsage(root, hostRows, wt, hourlyFrom, now) {
   const dirs = (dir) => {
     try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); }
     catch { return []; }
@@ -404,7 +404,7 @@ function grokUsage(root, hostRows, wt, hourlyFrom) {
   const mapped = new Map();
   const unresolved = new Map();
   snapshots.sort((a, b) => a.born - b.born || a.turns.length - b.turns.length || a.id.localeCompare(b.id) || a.cwd.localeCompare(b.cwd));
-  const seen = new Set(), rows = new Map(), sessions = new Map();
+  const seen = new Set(), rows = new Map(), sessions = new Map(), recent = new Map();
   for (const { id, cwd, turns } of snapshots) {
     if (!mapped.has(cwd)) {
       const confirmed = registeredProject(cwd, wt), parts = partsUnder(cwd, wt);
@@ -439,6 +439,12 @@ function grokUsage(root, hostRows, wt, hourlyFrom) {
         }
         if (m.model === primary) row.n++;
         if (m.partialTokens) row.partialTokens = true;
+        if (ts > now - RECENT_MS && ts <= now + RECENT_SHORT_MS) {
+          const x = recent.get(project) ?? { agent: 'grok', where: 'host', box: null, project, model: primary, cost60: 0, n60: 0, tok60: 0, last: 0 };
+          recent.set(project, x);
+          x.tok60 += tokSum(m) + m.unclassified; x.cost60 += m.ticks / 1e10;
+          if (m.model === primary) { x.n60++; x.last = Math.max(x.last, ts); }
+        }
         row.in += m.in; row.out += m.out; row.cr += m.cr; row.cw += m.cw;
         if (m.unclassified) row.unclassified = (row.unclassified ?? 0) + m.unclassified;
         row.cost = row.cost === null || m.ticks === null ? null : row.cost + m.ticks;
@@ -446,7 +452,7 @@ function grokUsage(root, hostRows, wt, hourlyFrom) {
     }
   }
   for (const r of rows.values()) if (r.cost !== null) r.cost /= 1e10;
-  return { rows: [...rows.values()], sessions: [...sessions.values()].map(({ ids, ...r }) => ({ ...r, n: ids.size })), files, bytes };
+  return { rows: [...rows.values()], sessions: [...sessions.values()].map(({ ids, ...r }) => ({ ...r, n: ids.size })), recent: [...recent.values()], files, bytes };
 }
 
 function grokModels(turn) {
@@ -2323,7 +2329,7 @@ async function main(argv) {
   });
   // A corrected Grok snapshot can shrink or move an old row; history() keeps only increasing totals.
   const grokHome = !opt.home && process.env.GROK_HOME || path.join(home, '.grok');
-  const grok = on('grok') ? grokUsage(path.join(grokHome, 'sessions'), res.rows, herdrWorktrees(home), res.hourlyFrom) : null;
+  const grok = on('grok') ? grokUsage(path.join(grokHome, 'sessions'), res.rows, herdrWorktrees(home), res.hourlyFrom, now) : null;
   if (grok) {
     rows = rows.concat(grok.rows);
     sessions = sessions.concat(grok.sessions);
@@ -2367,7 +2373,7 @@ async function main(argv) {
     top: res.top,
     punch: res.punch,
     punchDays: res.punchDays,
-    recent: res.recent,
+    recent: res.recent.concat(grok?.recent ?? []),
     other: Object.fromEntries(Object.entries(otherModels(seen)).map(([a, m]) => [a, on(a) ? m : []])),
     ...(opt.off.length ? { off: opt.off } : {}),
   };

@@ -2,6 +2,7 @@
 // Modified from Herdr Power Tools 2905dda: a row for each Claude profile with a limit, the block a row taller for each.
 // Modified: the dense view (props `dense`): agents in two columns, the block's height from denseHeight.
 // Modified: props `open` names the mod a click opens.
+// Modified: a failed or empty poll and an older snapshot of the dialog keep the last good reading.
 // The glance of the limits: the sidebar widget (props `{ role: "side" }`). A click on it opens
 // the dialog.
 //
@@ -47,6 +48,8 @@ const SIDE_HS = [SIDE_H, SIDE_H, SIDE_H, SIDE_H3, 102, 120];
 const DASHBOARD_LIMITS = "workflow-usage.limits";
 const TICK = 60_000;
 const CODEX_EVERY = 5 * 60_000;
+// An account the limits step answers without is dropped at this many answers in a row.
+const GONE_AFTER = 3;
 // The newest Codex session file of the last two day folders (<year>/<month>/<day>), and the last
 // lines of its tail with a reading (codexLast picks the newest that is no copy). The folder is the
 // script's argument, never part of its text.
@@ -76,6 +79,7 @@ function snapshotCodex(s) {
   const sh = [lx?.primary, lx?.secondary].find((x) => x && x.pct != null && x.resets && x.windowMinutes && x.windowMinutes < 1440);
   return {
     at: lx?.at ?? null,
+    read: s?.at ?? null,
     week: w && !w.none ? { pct: w.pct, resets: w.end, windowMs: WEEK_MS, samples: w.samples ?? [], at: w.at } : null,
     short: sh ? { pct: sh.pct, resets: sh.resets, windowMs: sh.windowMinutes * 60_000 } : null,
   };
@@ -106,6 +110,17 @@ export function publishLimits(s) {
   setShared(DASHBOARD_LIMITS, snapshotLimits(s));
 }
 
+// A reading with the windows it lacks taken from the one before.
+const filled = (r, before) => ({
+  ...r, ...(r.pct == null && before?.pct != null ? { pct: before.pct, resets: before.resets, samples: before.samples } : {}),
+  fiveHour: r.fiveHour ?? before?.fiveHour ?? null,
+});
+function newer(known, next) {
+  if (!known || !next) return next ?? known ?? null;
+  return (next.at ?? 0) >= (known.at ?? 0) ? filled(next, known) : filled(known, next);
+}
+const measured = (codex) => (codex?.week || codex?.short ? codex : null);
+
 export default class Glance {
   init(cx, role, props = null) {
     this.basic = new BasicPrograms();
@@ -118,7 +133,8 @@ export default class Glance {
     this.opens = props?.open ?? "workflow-usage";
     this.reading = null;   // Claude's limits and the time of their reading
     this.profiles = {};    // the other Claude profiles' readings, by id: the limits step's, else the dialog's
-    this.codex = null;     // { week, short }: the session file's or the snapshot's, by codexPick
+    this.missed = {};      // answers of the limits step in a row without the account
+    this.codex = null;     // { week, short, at, read }: the session file's or the snapshot's, by codexPick; `read`: when it was last looked up
     this.codexKeep = { week: null, short: null }; // codexPick's held readings and resets, by kind
     this.codexAt = 0;
     this.copilot = null;   // its month: the limits step's or the snapshot's, the newer
@@ -141,10 +157,13 @@ export default class Glance {
     const update = shared(DASHBOARD_LIMITS);
     if (!update || update.at <= this.dashboardAt) return false;
     this.dashboardAt = update.at;
-    this.reading = update.claude;
-    this.profiles = update.profiles ?? {};
-    this.codex = update.codex;
-    this.codexAt = update.at;
+    this.reading = newer(this.reading, update.claude);
+    for (const [id, r] of Object.entries(update.profiles ?? {})) this.profiles[id] = newer(this.profiles[id], r);
+    const codex = measured(update.codex);
+    if (codex && (codex.at ?? 0) >= (this.codex?.at ?? 0)) {
+      this.codex = { ...codex, read: update.at };
+      this.codexAt = update.at;
+    }
     if (update.copilot && (update.copilot.at ?? 0) >= (this.copilot?.at ?? 0)) this.copilot = update.copilot;
     return this.updateShown(now);
   }
@@ -164,7 +183,7 @@ export default class Glance {
     if (this.syncDashboard(now)) cx.notify();
     const dashboardAt = this.dashboardAt;
     try {
-      const checkCodex = forceCodex || now - this.codexAt >= CODEX_EVERY;
+      const checkCodex = forceCodex || !this.codex || now - this.codexAt >= CODEX_EVERY;
       const on = (id) => agentOn(shared, id);
       const step = on("claude") || on("copilot") ? this.readLimits(on) : Promise.resolve(undefined);
       const [local, profiles, codex, copilot] = await Promise.all([
@@ -176,19 +195,25 @@ export default class Glance {
       if (this.syncDashboard(Date.now())) cx.notify();
       // A dashboard collection or a manual refresh can finish while a poll is in flight.
       if (id !== this.pollId || dashboardAt !== this.dashboardAt) return;
-      const collected = shared(DASHBOARD_LIMITS)?.claude;
-      // The limits step's reading is the newest of the collector's rule: it stands. Read from the
-      // file alone, the local stat only has whole seconds: keep the collected peak for the same week.
-      if (local?.checked) this.reading = local;
-      else if (local && (local.at == null || local.at + 999 >= (collected?.at ?? 0))) {
-        if (local.resets === collected?.resets) local.pct = Math.max(local.pct, collected.pct);
+      const answered = (await step) !== undefined;
+      if (!on("claude")) {
+        this.reading = null;
+        this.profiles = {};
+        this.missed = {};
+      } else if (answered) {
+        // The limits step's reading is the newest of the collector's rule: it stands.
+        const reading = this.hold("default", this.reading, local);
+        this.reading = reading?.pct == null ? null : reading;
+        const ids = new Set([...Object.keys(this.profiles), ...Object.keys(profiles)]);
+        this.profiles = Object.fromEntries([...ids].map((id) => [id, this.hold(`profile:${id}`, this.profiles[id], profiles[id])]).filter(([, r]) => r));
+      } else if (local && (local.at == null || local.at + 999 >= (this.reading?.at ?? 0))) {
+        // The file's own time has whole seconds only: the known peak of the same week is kept.
+        if (local.resets === this.reading?.resets) local.pct = Math.max(local.pct, this.reading.pct);
         this.reading = local;
-      } else this.reading = collected ?? null;
-      if (!on("claude")) this.reading = null;
-      this.profiles = profiles ?? shared(DASHBOARD_LIMITS)?.profiles ?? {};
+      }
       this.codex = codex;
       this.copilot = copilot;
-      if (checkCodex) this.codexAt = now;
+      if (checkCodex && codex?.read >= now) this.codexAt = now;
       if (this.updateShown(Date.now())) cx.notify();
     } finally {
       if (manual) {
@@ -196,6 +221,12 @@ export default class Glance {
         cx.notify();
       }
     }
+  }
+
+  hold(key, known, next) {
+    this.missed[key] = next ? 0 : (this.missed[key] ?? 0) + 1;
+    if (next) return filled(next, known);
+    return this.missed[key] < GONE_AFTER ? known ?? null : null;
   }
 
   updateShown(now) {
@@ -229,7 +260,7 @@ export default class Glance {
       if (c === null) return null;
       if (c && typeof c === "object") {
         const w = c.week;
-        return w && w.pct != null ? { pct: w.pct, resets: w.resets, samples: w.samples ?? [], fiveHour: c.fiveHour ?? null, at: c.at ?? null, checked: true } : null;
+        return { pct: w?.pct ?? null, resets: w?.resets ?? null, samples: w?.samples ?? [], fiveHour: c.fiveHour ?? null, at: c.at ?? null };
       }
     } catch {}
     let reading, at = null;
@@ -245,26 +276,28 @@ export default class Glance {
   }
 
   // The other Claude profiles' readings, from the limits step: { id: reading }, or undefined when
-  // it could not run (then the dialog's stand).
+  // it could not run (then the known ones stand).
   readProfiles(limits) {
     if (limits === undefined) return undefined;
     const out = {};
     for (const [id, c] of Object.entries(limits?.claudeProfiles ?? {})) {
       const w = c?.week;
-      out[id] = { pct: w?.pct ?? null, resets: w?.resets ?? null, samples: w?.samples ?? [], fiveHour: c.fiveHour ?? null, at: c.at ?? null, checked: true };
+      out[id] = { pct: w?.pct ?? null, resets: w?.resets ?? null, samples: w?.samples ?? [], fiveHour: c.fiveHour ?? null, at: c.at ?? null };
     }
     return out;
   }
 
   // Codex's reading: the newest session file's or the snapshot's, per window kind (codexPick).
+  // A file with no reading yet, or a failed look, leaves the known one.
   async readCodex() {
-    let file = null, snap = shared(DASHBOARD_LIMITS)?.codex ?? null;
+    let file = null, snap = measured(shared(DASHBOARD_LIMITS)?.codex);
     try {
       const r = await sh(["-c", CODEX_READ, "sh", CODEX_SESSIONS()], { timeout: 5000 });
-      if (r.code === 0 && r.stdout.trim()) file = codexLast(r.stdout);
+      if (r.code === 0 && r.stdout.trim()) file = measured(codexLast(r.stdout));
     } catch {}
+    if (!file && this.codex) return this.codex;
     if (!snap) {
-      try { snap = snapshotCodex(JSON.parse(await readTextFile(SNAPSHOT()) ?? "null")); } catch {}
+      try { snap = measured(snapshotCodex(JSON.parse(await readTextFile(SNAPSHOT()) ?? "null"))); } catch {}
     }
     if (!file && !snap) return null;
     const pick = (k) => {
@@ -274,7 +307,7 @@ export default class Glance {
       const at = x.r === file?.week ? file.at : snap?.at;
       return sampledCodexWeek(x.r, at, [snap?.week, this.codex?.week], x.keep?.cut);
     };
-    return { week: pick("week"), short: pick("short") };
+    return { week: pick("week"), short: pick("short"), at: Math.max(file?.at ?? 0, snap?.at ?? 0) || null, read: file ? Date.now() : snap.read ?? null };
   }
 
   // Copilot's reading: the limits step's (its user cache), or the dialog's when newer.
@@ -338,7 +371,7 @@ export default class Glance {
   summary(cx) {
     const t = theme(), ru = language() === "ru", narrow = sidebarWidth() < 160;
     const basic = this.basic.rows(cx);
-    const quota = basic.some(p => p.program === "grok") ? this.quota.read(cx) : null;
+    const quota = checking() ? null : this.quota.read(cx);
     const source = { claude: this.reading, profiles: this.profiles, codex: this.codex, copilot: this.copilot };
     const rows = accounts(source, agentsOn(shared), basic, quota, Date.now(), shared("names.hidden") === true, ru);
     const period = shared("workflow-usage.period") === "short" ? "short" : "week";

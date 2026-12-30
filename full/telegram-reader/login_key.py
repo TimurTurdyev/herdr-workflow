@@ -5,6 +5,11 @@ from contextlib import contextmanager
 from project_link import require
 
 
+class KeychainError(ValueError):
+    def __init__(self, status):
+        self.status = status
+
+
 class Keychain:
     def __init__(self):
         ptr = c.c_void_p
@@ -19,6 +24,7 @@ class Keychain:
             (self.core, "CFDataGetBytePtr", ptr, ptr),
             (self.core, "CFRelease", None, ptr),
             (self.security, "SecItemAdd", c.c_int32, ptr, ptr),
+            (self.security, "SecItemUpdate", c.c_int32, ptr, ptr),
             (self.security, "SecItemCopyMatching", c.c_int32, ptr, c.POINTER(ptr)),
             (self.security, "SecItemDelete", c.c_int32, ptr),
         ):
@@ -29,7 +35,7 @@ class Keychain:
         return c.c_void_p.in_dll(self.core if name.startswith("kCF") else self.security, name).value
 
     @contextmanager
-    def query(self, **items):
+    def query(self, *, attributes=False, **items):
         cf = self.core
         allocated = []
 
@@ -40,7 +46,7 @@ class Keychain:
 
         try:
             q = keep(cf.CFDictionaryCreateMutable(None, 0, None, None))
-            fields = {
+            fields = items if attributes else {
                 "kSecClass": self.symbol("kSecClassGenericPassword"),
                 "kSecAttrService": keep(cf.CFStringCreateWithCString(None, b"Workflow Telegram Reader", 0x08000100)),
                 "kSecAttrAccount": keep(cf.CFStringCreateWithCString(None, b"workflow-chat-v1", 0x08000100)),
@@ -60,6 +66,14 @@ class Keychain:
         with self.query(kSecValueData=json.dumps(data).encode()) as q:
             require(self.security.SecItemAdd(q, None) == 0)
 
+    def replace(self, data):
+        raw = json.dumps(data).encode()
+        require(0 < len(raw) <= 8192)
+        with self.query() as q, self.query(attributes=True, kSecValueData=raw) as values:
+            status = self.security.SecItemUpdate(q, values)
+            if status:
+                raise KeychainError(status)
+
     def read(self, interactive=False):
         result = c.c_void_p()
         options = {} if interactive else {"kSecUseAuthenticationUI": self.symbol("kSecUseAuthenticationUIFail")}
@@ -67,7 +81,9 @@ class Keychain:
             status = self.security.SecItemCopyMatching(q, c.byref(result))
         if status == -25300:
             return None
-        require(status == 0 and result.value)
+        if status:
+            raise KeychainError(status)
+        require(result.value)
         try:
             n = self.core.CFDataGetLength(result)
             require(0 < n <= 8192)

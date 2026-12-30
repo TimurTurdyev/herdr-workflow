@@ -5,10 +5,10 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { exec, home, checking, spaces, panes, terminals, theme, props, run, shared, setShared, closeOverlay, readTextFile, pickFiles, settings, window as app } from "herdr";
+import { exec, home, checking, spaces, panes, terminals, theme, props, run, shared, setShared, closeOverlay, readTextFile, pickFiles, settings, knownAgents, window as app } from "herdr";
 import { chainRoles } from "./roles.js";
 import { watchModels } from "./models.js";
-import { teamSummary, teamFooter, TeamEditor, describe, diagnosis, targetControls } from "./team.js";
+import { teamSummary, teamFooter, TeamEditor, describe, reason, targetControls } from "./team.js";
 import * as alias from "./alias.js";
 import { places, hiding, appIcon, statusMark, STATUS } from "./names.js";
 import { GrokQuota } from "./grok-quota.js";
@@ -85,6 +85,108 @@ const PREFER = [["executor", "исполнители"], ["coordinator", "коо�
 const base = (path) => String(path ?? "").replace(/\/+$/, "").split("/").pop() || path;
 // hc names a terminal's place "<space> / <tab>".
 const spaceOf = (a) => a.where?.split(" / ")[0] || base(a.cwd) || "?";
+// chain's own words for a folder the program has not accepted. The panel does not rephrase them.
+const UNTRUSTED = "папка не доверена в этой программе";
+const NOBODY_ERROR = "нет годной программы для координатора";
+const normPath = (p) => String(p ?? "").replace(/\/+$/, "");
+
+// No fallback on the rule is chain's "Спросить". Anything else with an empty goal is simply nobody fit.
+function ruleAsks(route) {
+  const rule = route?.rule;
+  if (!rule || typeof rule !== "object") return false;
+  if (rule.fallback == null) return true;
+  return (route.reasons || []).some((s) => String(s).includes("Спросить"));
+}
+
+function handoffGoal(route) {
+  const named = describe(route?.actual);
+  if (named) return named;
+  return ruleAsks(route) ? "Спросить" : "годного аккаунта нет";
+}
+
+// One line per account. chain repeats the same "program: reason" while it walks the pool; the second copy adds nothing.
+function accountReasons(route, candidates) {
+  const rows = new Map();
+  for (const r of candidates ?? []) {
+    if (!r?.program || rows.has(r.program)) continue;
+    rows.set(r.program, {
+      program: r.program,
+      out: r.out || "",
+      left: Number.isFinite(r.left) ? r.left : null,
+      trust: r.out === UNTRUSTED,
+    });
+  }
+  const seen = new Set();
+  for (const raw of route?.reasons ?? []) {
+    const text = String(raw).trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    const cut = text.indexOf(": ");
+    const program = cut > 0 ? text.slice(0, cut) : "";
+    const why = cut > 0 ? text.slice(cut + 2) : text;
+    let row = program ? rows.get(program) : null;
+    if (program && !row) {
+      row = { program, out: "", left: null, trust: false };
+      rows.set(program, row);
+    }
+    if (!row) {
+      if (why) rows.set(`plain:${text}`, { program: "", out: why, left: null, trust: why === UNTRUSTED });
+      continue;
+    }
+    if (why === UNTRUSTED) row.trust = true;
+    if (!row.out) row.out = why;
+    else if (why && why !== row.out && !row.out.split("; ").includes(why)) row.out = `${row.out}; ${why}`;
+  }
+  return [...rows.values()].filter((r) => r.out);
+}
+
+function shownReason(row) {
+  return [...new Set(String(row.out ?? "").split("; ").map((part) => reason(part.trim())).filter(Boolean))].join("; ");
+}
+
+function handoffHint(c) {
+  if (!c.team) {
+    if (!c.pick) return hiding() ? "Годного аккаунта нет" : (c.error ?? "годного аккаунта нет");
+    if (hiding()) return c.pick === c.chosen
+      ? "Если аккаунт не стартует, chain попробует следующий годный."
+      : "Если аккаунт не стартует, передача закончится ошибкой: другой не возьмется.";
+    return c.pick === c.chosen
+      ? `Если ${c.pick} не стартует, chain попробует следующий годный аккаунт.`
+      : `Если ${c.pick} не стартует, передача закончится ошибкой с причиной: другой аккаунт не возьмется.`;
+  }
+  if (c.target) return "Разовое назначение. Перед стартом chain повторно проверит выбор.";
+  if (describe(c.route?.actual)) return "Передача по действующему правилу.";
+  if (accountReasons(c.route, c.candidates).some((r) => r.trust)) {
+    return "Годного аккаунта нет. Откройте аккаунт и ответьте на экран доверия, затем снова нажмите Передать.";
+  }
+  if (ruleAsks(c.route)) return "Правило команды останавливает автоматический выбор.";
+  return "Годного аккаунта нет.";
+}
+
+// Hand-pick stays when someone is still fit, including a manual-only account.
+function choosable(candidates) {
+  return (candidates ?? []).some((r) => r?.program && !r.out);
+}
+
+// The transfer's own space: chain may name it, else the space whose folder is the project, else the coordinator's tab.
+function projectSpace(terminal, project, spaceId) {
+  const list = spaces();
+  const local = (s) => s && !s.machine;
+  if (spaceId) {
+    const named = list.find((s) => s.id === spaceId && local(s));
+    if (named) return named;
+  }
+  const want = normPath(project);
+  const byFolder = list.find((s) => {
+    if (!local(s)) return false;
+    const order = new Map((s.tabs ?? []).map((tab, i) => [tab.id, i]));
+    const first = panes().filter((p) => order.has(p.tab) && p.cwd).sort((a, b) => order.get(a.tab) - order.get(b.tab))[0];
+    return normPath(first?.cwd || s.folder) === want;
+  });
+  if (byFolder) return byFolder;
+  const pane = panes().find((p) => p.terminal === terminal);
+  return list.find((s) => local(s) && pane && (s.tabs ?? []).some((tab) => tab.id === pane.tab)) ?? null;
+}
 // The sidebar's agent list reads each agent's account from here and skips its own call while this is fresh.
 const SHARED = "chain.agents";
 const publish = (asked, d) => setShared(SHARED, { at: Date.now(), asked, project: d.project,
@@ -310,7 +412,7 @@ export default class ChainAccounts extends View {
       }
       if (this.confirm !== c || this.projectVisit !== visit || this.asked !== this.folder()) return;
       Object.assign(c, { candidates: r?.candidates ?? [], chosen: r?.program, pick: r?.program,
-        project: r?.project, route: r?.team, current: r?.current, target, error, loading: false });
+        project: r?.project, space: r?.space ?? null, route: r?.team, current: r?.current, target, error, loading: false });
       if (c.project) {
         try {
           const d = await chain(["team", "preview", "--cwd", c.project, "--row", "coordinator"]);
@@ -580,6 +682,54 @@ export default class ChainAccounts extends View {
         .children(missing.map((m) => this.missingRow(t, b, m))));
   }
 
+  // The account's own tab in the project space, with no first message: the person answers the trust screen.
+  openTrust(cx, program) {
+    const c = this.confirm;
+    if (!c?.project || !program || this.asked !== this.folder()) return;
+    c.opening = program;
+    c.openNote = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const fail = (text) => {
+        if (this.confirm !== c) return;
+        c.opening = null;
+        c.openNote = text;
+        cx.notify();
+      };
+      const space = projectSpace(c.terminal, c.project, c.space);
+      if (!space) return fail("Пространство проекта не найдено");
+      let list;
+      try {
+        list = await knownAgents(space.machine ? { on: space.machine } : {});
+      } catch (e) {
+        return fail(hiding() ? "Не удалось открыть вкладку" : `Не удалось открыть вкладку: ${e?.message ?? e}`);
+      }
+      if (this.confirm !== c || this.asked !== this.folder()) return;
+      const agent = (list ?? []).find((x) => x.key === program || x.run?.[0] === program);
+      if (!agent?.run?.length || agent.installed === false) {
+        return fail(hiding() ? "Herdr не нашел программу" : `Herdr не нашел программу ${program}`);
+      }
+      run("tab.new", { space: space.id, folder: c.project, argv: agent.run, focus: true });
+      if (this.confirm === c) this.confirm = null;
+      // The panel would cover the new tab's trust screen.
+      if (this.overlay) closeOverlay(this.overlay);
+      cx.notify();
+    });
+  }
+
+  reasonLine(t, c, r, i) {
+    const hidden = hiding();
+    const why = shownReason(r);
+    const left = Number.isFinite(r.left) ? `остаток ${Math.round(r.left)}%` : "";
+    const id = r.program || `plain-${i}`;
+    return h_flex().id(`reason-${id}`).gap(8).items_center().min_w(0).py(2)
+      .when(Boolean(r.program), (el) => el.child(div().w(110).flex_none().child(hidden ? alias.label(r.program) : r.program)))
+      .child(div().flex_1().min_w(0).child([why, left].filter(Boolean).join(", ")))
+      .when(r.trust && Boolean(c.project) && Boolean(r.program), (el) => el.child(this.button(
+        t, `open-here-${id}`, "Открыть здесь", (cx) => this.openTrust(cx, r.program),
+        { disabled: Boolean(this.busy) || c.opening === r.program, tip: "Вкладка в папке проекта, без первого сообщения" })));
+  }
+
   candidateRow(t, c, r, now) {
     const usable = !r.out;
     const picked = c.pick === r.program;
@@ -601,23 +751,30 @@ export default class ChainAccounts extends View {
     const c = this.confirm;
     const box = v_flex().gap(2).pl(28).pt(4).pb(4);
     if (c.loading) return box.child(div().text_size(14).text_color(t.muted).child("смотрю, какие аккаунты годны..."));
-    const hint = c.team ? (c.target ? "Разовое назначение. Перед стартом chain повторно проверит выбор." : "Передача по действующему правилу.")
-      : !c.pick ? c.error ?? "годного аккаунта нет"
-      : c.pick === c.chosen ? `Если ${c.pick} не стартует, chain попробует следующий годный аккаунт.`
-      : `Если ${c.pick} не стартует, передача закончится ошибкой с причиной: другой аккаунт не возьмется.`;
+    const hint = handoffHint(c);
+    const reasons = accountReasons(c.route, c.candidates);
+    const listed = new Set(reasons.map((r) => r.program));
+    const rest = [];
+    for (const r of c.candidates ?? []) {
+      if (!r?.program || listed.has(r.program)) continue;
+      listed.add(r.program);
+      rest.push(r);
+    }
     return box
       .child(div().text_size(14).text_color(t.foreground).pb(2).child(`Кому передать координатора "${name}"?`))
       .when(Boolean(c.route), el => el.child(div().child(`Текущий при запуске: ${describe(c.current) || (hiding() ? alias.label(a.program) : a.program)}${c.current?.model ? "" : " · модель неизвестна"}${c.current?.effort ? "" : " · усилие неизвестно"}`))
-        .child(div().child(`Цель: ${describe(c.route.actual) || "Спросить"}`))
-        .child(div().child(diagnosis(c.route))))
+        .child(div().id("handoff-goal").child(`Цель: ${handoffGoal(c.route)}`)))
+      .when(reasons.length > 0, (el) => el.children(reasons.map((r, i) => this.reasonLine(t, c, r, i))))
       .when(Boolean(c.project), el => el.child(div().child(`Проект передачи: ${hiding() ? alias.project(base(c.project)) : c.project}`)))
-      .when(Boolean(c.team), el => el.child(targetControls(this, t, "handoff", "Разовый выбор", c.target || c.route?.actual,
+      .when(Boolean(c.team) && choosable(c.candidates), el => el.child(targetControls(this, t, "handoff", "Разовый выбор", c.target || c.route?.actual,
         c.team.profiles, "coordinator", (target, cx) => this.ask(cx, a, target)))
         .child(this.button(t, "save-handoff-rule", c.saved ? "Правило сохранено" : "Сделать правилом проекта",
           cx => this.saveHandoff(cx, a), { disabled: c.saved || !c.route?.actual || Boolean(this.busy),
             tip: hiding() ? alias.project(base(c.project)) : c.project })))
-      .when(!c.team, el => el.children(c.candidates.map((r) => this.candidateRow(t, c, r, now))))
-      .when(Boolean(c.error), el => el.child(div().text_color(t.blocked).child(hiding() ? "Передача недоступна" : c.error)))
+      .when(!c.team, el => el.children(rest.map((r) => this.candidateRow(t, c, r, now))))
+      .when(Boolean(c.error) && !(c.route && handoffGoal(c.route) === "годного аккаунта нет" && c.error === NOBODY_ERROR),
+        el => el.child(div().text_color(t.blocked).child(hiding() ? "Передача недоступна" : c.error)))
+      .when(Boolean(c.openNote), (el) => el.child(div().id("handoff-open-note").text_color(t.muted).child(c.openNote)))
       .child(h_flex().gap(10).items_center().pt(4)
         .child(div().flex_1().min_w(0).text_size(14).text_color(c.pick ? t.muted : t.blocked).child(hint))
         .child(this.button(t, `handoff-yes-${a.terminal}`, "Передать", (cx) => this.handoff(cx, a),

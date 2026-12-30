@@ -13,7 +13,7 @@ import stat
 import sys
 
 from project import (DESKTOP, MIB, RESERVE, NoSpace, check_progress, checked, fingerprint,
-                     has_desktop, plain, private, staging)
+                     has_desktop, hollow, plain, private, staging)
 from project_link import require
 
 
@@ -139,8 +139,7 @@ def normalize(row, chat):
     if row.get("reply_to_message_id") and not row.get("reply_to_peer_id"):
         rec["reply_to"] = {"chat_id":chat, "id":positive(row["reply_to_message_id"], 2**31)}
     if any(row.get(k) is not None for k in ("forwarded_from", "forwarded_from_id", "forwarded_from_name", "fwd_from")):
-        rec["fwd_from"] = True
-        return rec, None
+        rec["fwd_from"] = rec["fwd_content"] = True
     rec["text"] = body(row.get("text", row.get("text_entities", "")))
     if row.get("text_entities"):
         require(body(row["text_entities"]) == rec["text"])
@@ -230,7 +229,9 @@ def media_conflict(rows):
 
 
 def conflicts(rows):
-    return media_conflict(rows) or len({identity(r) for r in rows}) > 1
+    # A forward saved without its content says nothing about the text.
+    return (media_conflict(rows) or len({identity(dict(r, text=None)) for r in rows}) > 1 or
+            len({identity(r) for r in rows if not hollow(r)}) > 1)
 
 
 def ingest(project, folder, args, *, verify=None):
@@ -331,7 +332,7 @@ def ingest(project, folder, args, *, verify=None):
 
 
 def rank(row):
-    return row["edit"], row.get("file",{}).get("status") == "local", encode(row)
+    return not hollow(row), row["edit"], row.get("file",{}).get("status") == "local", encode(row)
 
 
 def describe(folder, value):
@@ -364,14 +365,17 @@ def merged_row(db, extended, mid):
     live = db.execute("SELECT data FROM messages WHERE id=?", (mid,)).fetchone()
     rows = desktop + ([json.loads(live[0])] if live else [])
     chosen = rows[-1] if live else max(desktop, key=rank)
+    if desktop and hollow(chosen):
+        best = max(desktop, key=rank)
+        chosen = chosen if hollow(best) else best
     require(type(mid) is int and 0 < mid < 2**31 and chosen["id"] == mid)
     file = chosen.get("file", {"status":"none"})
-    output = {k:chosen.get(k) for k in ("chat_id","id","date","edit","reply_to","author","text","fwd_from","action")}
-    output.update(source="telegram" if live else "desktop", type=chosen.get("type","message"),
+    output = {k:chosen.get(k) for k in ("chat_id","id","date","edit","reply_to","author","text","fwd_from","fwd_content","action")}
+    output.update(source="telegram" if live and chosen is rows[-1] else "desktop", type=chosen.get("type","message"),
                   file=file, conflict=conflicts(rows), versions=len(rows))
     other = {r["file"]["sha256"]:r["file"] for r in desktop
              if r.get("file", {}).get("status") == "local" and r["file"]["sha256"] != file.get("sha256")}
-    if other and not chosen.get("fwd_from"):
+    if other:
         output["desktop_files"] = [other[key] for key in sorted(other)]
     return output
 

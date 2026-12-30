@@ -60,6 +60,8 @@ async def connect(owner, project):
 
 
 BACKGROUND = "workflow-chat-background-v2"
+# Messages asked by number at once: the request has to fit the 512 bytes the service reads.
+BATCH = 20
 
 
 async def control(message, timeout=3):

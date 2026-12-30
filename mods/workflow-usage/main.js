@@ -42,7 +42,7 @@ import { HOUR_MS, localMidnight, nextLocalMidnight, usableStart, WEEK_MS, evenAt
 import { verdict, limitBlock, freeBlock, FREE_WORDS, paceWords, levelColor, dayWord, clock, dur, dryAt, byDanger, shortWhen as whenShort } from "./limits.js";
 import { BasicPrograms, NO_DATA } from "./basic.js";
 import { estimatedUsd, publishWeek, tokenCount, usageText } from "./project-week.js";
-import { GrokQuota, paceAt } from "./grok-quota.js";
+import { GrokQuota, paceAt, grokLimit, grokReport, grokSignature, sharedReport, stamp } from "./grok-quota.js";
 import Glance, { agentIcon, publishLimits, snapshotLimits } from "./glance.js";
 import Panel from "./panel.js";
 import { accounts } from "./overview.js";
@@ -202,7 +202,7 @@ const lidsOf = (weeks) => AGENT_IDS.flatMap((a) => (a === "claude" ? Object.keys
 function limitName(lid, weeks) {
   const a = lidAgent(lid), pf = lid.slice(a.length + 1);
   if (pf) return `${AGENTS[a]} ${shared("names.hidden") === true ? alias.project(pf) : pf}`;
-  return a === "claude" && Object.keys(weeks ?? {}).some((k) => k.startsWith("claude:")) ? `${AGENTS[a]} default` : AGENTS[a];
+  return a === "claude" && Object.keys(weeks ?? {}).some((k) => k.startsWith("claude:")) ? `${AGENTS[a]} default` : AGENTS[a] ?? GROUPS[a];
 }
 const windowName = (lid, weeks) => `${limitName(lid, weeks)} ${weeks?.[lid]?.month ? "month" : "week"}`;
 // "1,234 requests", "1 request".
@@ -460,6 +460,7 @@ export default class Usage extends View {
       }
       if (failed) { this.failed = failed; return; }
       publishWeek(docs.find((entry) => entry.machine === null)?.doc, true);
+      const grokNow = await grokReport();
       const tParse = Date.now();
       const now = Date.now();
       const data = prepare(docs, now, rules, prices);
@@ -475,6 +476,9 @@ export default class Usage extends View {
       }
       if (data.codex) weeks.codex = weekView(data, now, "codex");
       if (data.copilot) weeks.copilot = weekView(data, now, "copilot");
+      // Grok's week is drawn as of its last measurement: what came after it is no reading.
+      data.grok = grokLimit(grokNow, now);
+      if (data.grok) weeks.grok = weekView(data, data.grok.at, "grok");
       await cx.sleep(0);
       const order = byDanger(Object.values(weeks).map((w) => ({ w, block: w.none ? null : limitBlock(w.pct, w.end, windowOf(w), now) })));
       const claims = [];
@@ -491,7 +495,8 @@ export default class Usage extends View {
       for (const w of Object.values(weeks)) { for (const k of w.top) used.add(k); for (const [k] of w.pts ?? []) used.add(k); }
       for (const r of Object.values(ranges)) { for (const p of r.projects) used.add(p.key); for (const s of r.biggest) used.add(s.p); }
       const profileLids = Object.keys(weeks).filter((k) => k.startsWith("claude:"));
-      const burn = data.hasRecent ? burning(data.recent, BURNING_MOST, weeks.copilot || profileLids.length ? ["claude", ...profileLids, "codex", ...(weeks.copilot ? ["copilot"] : [])] : undefined) : null;
+      const burnLids = ["claude", ...profileLids, "codex", ...(weeks.copilot ? ["copilot"] : []), ...(weeks.grok ? ["grok"] : [])];
+      const burn = data.hasRecent ? burning(data.recent, BURNING_MOST, burnLids) : null;
       for (const b of Object.values(burn ?? {})) for (const x of b.rows) used.add(x.p);
       const projects = {};
       for (const k of used) if (data.projects[k]) projects[k] = data.projects[k];
@@ -502,6 +507,7 @@ export default class Usage extends View {
       // `agents`: the agents that were on (usage-agents.js), so the next open shows no other's.
       const snap = {
         v: SNAPSHOT_V, at: now, tz: data.tz, collectDevcontainers: withDevcontainers, agents: on, rules: rulesSig(rules, prices), weeks, claims,
+        grok: grokSignature(grokNow, now),
         codex: lx ? { at: lx.at, plan: lx.plan ?? null, primary: lx.primary ?? null, secondary: lx.secondary ?? null } : null,
         ranges, year, projects, machines: status,
         blocked: data.blocked, docker: data.docker, hasTop: data.top.length > 0, recent: burn, took, folds: this.folds,
@@ -540,6 +546,16 @@ export default class Usage extends View {
     if (sig !== this.rulesSeen) { this.rulesSeen = sig; this.rulesTried = null; }
     if (!this.snap || this.busy || (this.snap.rules ?? "[]") === sig || this.rulesTried === sig) return;
     this.rulesTried = sig;
+    cx.spawn(async (cx) => { await cx.sleep(0); await this.collect(cx); });
+  }
+
+  // A Grok measurement made since the last collection (here or in another copy): its week is
+  // worked out again, once for each new measurement.
+  followGrok(cx) {
+    if (!this.snap || this.busy || checking()) return;
+    const sig = grokSignature(sharedReport(), Date.now());
+    if (sig === (this.snap.grok ?? null) || sig === this.grokTried) return;
+    this.grokTried = sig;
     cx.spawn(async (cx) => { await cx.sleep(0); await this.collect(cx); });
   }
 
@@ -1146,10 +1162,11 @@ export default class Usage extends View {
     };
   }
 
-  // The limits with a reading, Claude first (its profiles after the default one), then Codex, then Copilot's month.
+  // The limits with a reading, Claude first (its profiles after the default one), then Codex, then
+  // Copilot's month; Grok's last, while its ruler is shown.
   weekly() {
     const w = this.snap?.weeks ?? {};
-    return lidsOf(w).filter((a) => !w[a].none);
+    return [...lidsOf(w), ...(this.extraRuler && w.grok ? ["grok"] : [])].filter((a) => !w[a].none);
   }
 
   // The switch of the weekly limits, when the charts take turns (narrow).
@@ -1189,18 +1206,23 @@ export default class Usage extends View {
     }
     const shown = lay.wide ? list : [list.includes(this.focused()) ? this.focused() : list[0]];
     const tabs = !lay.wide && list.length > 1;
-    shown.forEach((agent, i) => row.child(this.column(t, agent, lay, tabs, i === shown.length - 1)));
+    // Grok's title carries its measurement time, so the note on the nights goes to the last other column.
+    let note = shown.length - 1;
+    while (note > 0 && lidAgent(shown[note]) === "grok") note--;
+    shown.forEach((agent, i) => row.child(this.column(t, agent, lay, tabs, i === note)));
     return row;
   }
 
-  // One weekly limit: its title (or the switch), its chart, its Burning now. `last`: the column
-  // at the right, which carries the note on the nights.
-  column(t, agent, lay, tabs, last) {
+  // One weekly limit: its title (or the switch), its chart, its Burning now. `note`: the column
+  // which carries the note on the nights.
+  column(t, agent, lay, tabs, note) {
     const title = h_flex().flex_none().h(CHART_TITLE).mb(6).gap(8).items_center()
       .child(tabs ? this.switcher(t) : h_flex().gap(7).items_center().text_size(BODY).font_semibold()
         .child(agentIcon(lidAgent(agent), 14)).child(div().child(windowName(agent, this.snap.weeks))))
       .child(div().flex_1());
-    if (last) title.child(div().text_size(LABEL).text_color(t.dim).whitespace_nowrap().child("shaded: 00–08, not counted"));
+    const w = this.snap.weeks?.[agent];
+    if (!tabs && lidAgent(agent) === "grok" && w?.at) title.child(div().text_size(LABEL).text_color(t.dim).whitespace_nowrap().child(`measured ${when(w.at, Date.now())}`));
+    if (note) title.child(div().text_size(LABEL).text_color(t.dim).whitespace_nowrap().child("shaded: 00–08, not counted"));
     return v_flex().flex_1().min_w(0)
       .child(title)
       .child(this.week(t, agent, lay.chart))
@@ -1353,8 +1375,9 @@ export default class Usage extends View {
     const even = lerp(w.even, at);
     if (at <= w.now) {
       const last = w.tops[w.tops.length - 1];
-      // A month's slots are days, its last the day so far: read between them, as the chart draws.
-      if (w.month) return { used: true, v: lerp(w.times.map((t, i) => [t, last[i]]), at), even };
+      // A month's slots are days, its last the day so far, and Grok's line has a point at each
+      // reading: read between them, as the chart draws.
+      if (w.month || w.agent === "grok") return { used: true, v: lerp(w.times.map((t, i) => [t, last[i]]), at), even };
       const i = Math.min(w.times.length - 1, Math.max(0, Math.round((at - w.start) / HOUR_MS)));
       return { used: true, v: last[i], even };
     }
@@ -2123,7 +2146,8 @@ export default class Usage extends View {
     }
     const snap = this.snap;
     const basic = this.basic.rows(cx);
-    const quota = basic.some(p => p.program === "grok") ? this.quota.read(cx) : null;
+    const quota = checking() ? null : this.quota.read(cx);
+    if (this.loaded && this.panel.tab !== "executors") this.followGrok(cx);
     const latest = shared("workflow-usage.limits");
     const source = snap && !(latest?.at > snap.at) ? snapshotLimits(snap) : latest ?? {};
     const rows = accounts(source, enabled, basic, quota, now, hidden, ru);
@@ -2159,8 +2183,9 @@ export default class Usage extends View {
     if (!this.loaded) return root.child(this.note(t, ru ? "Загрузка..." : "Loading..."));
     if (!w || w.none || w.end <= Date.now()) return root.child(this.note(t, ru ? "Нет актуального замера" : "No current reading"));
     this.colors = this.palette(this.snap.ranges.week);
+    const measured = lidAgent(key) === "grok" ? (ru ? `Замер ${stamp(w.at)}. ` : `Measured ${stamp(w.at)}. `) : "";
     root.child(this.week(t, key, 186)).child(div().text_size(12).text_color(t.muted)
-      .child(ru ? "Пунктир - прогноз. Время с 00 до 08 не учитывается." : "Dashed line: forecast. Hours from 00 to 08 are excluded."));
+      .child(measured + (ru ? "Пунктир - прогноз. Время с 00 до 08 не учитывается." : "Dashed line: forecast. Hours from 00 to 08 are excluded.")));
     this.build(cx);
     return root;
   }
@@ -2168,6 +2193,7 @@ export default class Usage extends View {
   draw(cx) {
     const t = theme();
     this.followRules(cx);
+    this.followGrok(cx);
     this.relink(cx);
     const rv = this.snap ? this.ensure(cx) : null;
     this.colors = this.palette(rv ?? this.snap?.ranges?.[this.range]);

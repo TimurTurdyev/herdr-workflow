@@ -1,4 +1,4 @@
-# Layout and individual components v0.1.0
+# Layout and individual components v0.3.0
 
 For the combined archive with both helpers, use [Full Setup](FULL-SETUP.md).
 

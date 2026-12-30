@@ -144,6 +144,7 @@ export function reason(s) {
   if (s.includes("не подтверждена")) return "Доступность модели не подтверждена";
   if (s.includes("неизвестен")) return "Остаток неизвестен";
   if (s.includes("Спросить")) return "Спросить";
+  if (s.includes("папка не доверена")) return "Папка не доверена";
   if (s.includes("модел")) return "Модель недоступна";
   return "Профиль недоступен";
 }

@@ -17,6 +17,8 @@ const REOPEN_MS = 3000;
 const MAX_QUERY = 160;
 export const MAX_PICKED = 20;
 const LABEL = "workflow.telegram";
+const DOWNLOAD = "workflow.telegram-run";
+const downloadId = t => t.labels?.[DOWNLOAD] ?? t.labels?.["herdr.tab"];
 const READABLE = ["idle", "partial"];
 const STATES = [...READABLE, "unstarted", "linked", "busy", "unavailable"];
 const PAGE_ERRORS = { 2: "occupied", 3: "changed" };
@@ -209,7 +211,7 @@ export class Inbox {
     }
     if (this.verified) {
       for (const t of terminals()) {
-        const name = t.labels?.[LABEL], id = t.labels?.["herdr.tab"];
+        const name = t.labels?.[LABEL], id = downloadId(t);
         if (t.state !== "live" || t.cwd !== this.root || !nameOK(name) || !id) continue;
         const key = this.root + "\n" + name;
         const run = runs.get(key);
@@ -217,7 +219,7 @@ export class Inbox {
           if (run.id === id) run.started = true;
           continue;
         }
-        runs.set(key, { id, launching: false, failed: false, at: Date.now(), started: true, visible: false });
+        runs.set(key, { id, launching: false, failed: false, at: Date.now(), started: true, visible: false, terminal: null });
         this.rev++;
       }
     }
@@ -293,9 +295,8 @@ export class Inbox {
     return row && page?.name === row.name && page.tag === row.tag ? row : null;
   }
 
-  current() {
-    const row = this.busy.page ? null : this.reading();
-    return row?.name ?? null;
+  canRequest(row) {
+    return !this.busy.page && this.reading() === row && !this.running(row.name);
   }
 
   open(cx, name) {
@@ -433,7 +434,7 @@ export class Inbox {
     cx.notify();
   }
 
-  // The terminal tab closes on exit. Only the exit code survives.
+  // Only a known exit code confirms that the download finished.
   outcomes(cx) {
     for (const [key, { name, kind, done, code }] of dialogs) {
       if (!done || !key.startsWith(this.root + "\n") || this.busy.list || (kind === "import" && this.busy.page)) continue;
@@ -447,12 +448,14 @@ export class Inbox {
     for (const { name } of this.chats ?? []) {
       const run = this.running(name);
       if (!run) continue;
-      const t = terminals().find(t => t.labels?.["herdr.tab"] === run.id);
+      const t = terminals().find(t => downloadId(t) === run.id);
       // The terminal can start and finish before its tab appears.
       const live = t?.state === "live";
-      const visible = live && spaces().some(s => s.tabs.some(tab => tab.id === run.id));
-      if (run.visible !== visible) {
+      const terminal = live && t.labels[DOWNLOAD] ? t.address : null;
+      const visible = live && !terminal && spaces().some(s => s.tabs.some(tab => tab.id === run.id));
+      if (run.visible !== visible || run.terminal !== terminal) {
         run.visible = visible;
+        run.terminal = terminal;
         this.rev++;
         if (visible) command("tab.rename", { id: run.id, name: language() === "ru" ? "Telegram: загрузка" : "Telegram: download" });
       }
@@ -520,23 +523,27 @@ export class Inbox {
   }
 
   start(cx, row) {
-    this.confirm = this.notice = null;
-    const { gen, root } = this, key = root + "\n" + row.name;
+    this.confirm = this.notice = this.copied = null;
+    const { gen, root, key: placeKey } = this, key = root + "\n" + row.name;
+    const tail = row.mode === "tail";
     const id = "tb" + Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
-    const run = { id, launching: true, failed: false, at: 0, started: false, visible: false };
+    const run = { id, launching: true, failed: false, at: 0, started: false, visible: false, terminal: null };
     runs.set(key, run);
     cx.notify();
-    // Keep the launch alive if the tab closes before hc replies.
+    // Closing a progress tab hangs up its terminal. A tail runs once, with progress in a peek.
     cx.spawn(async () => {
-      if (!this.look() || gen !== this.gen) {
+      const sameProject = this.closed && tail ? place(this.space).key === placeKey : this.look() && gen === this.gen;
+      if (!sameProject) {
         runs.delete(key);
         this.rev++;
         return;
       }
       let code = null;
       try {
-        code = (await hc(["run", "--bg", "--json", "--no-parent", "--cwd", root, "--label", "herdr.space=" + this.space,
-          "--label", "herdr.tab=" + id, "--label", LABEL + "=" + row.name, "--", tool(), "fetch", row.name, row.tag])).code;
+        const labels = tail ? ["--label", DOWNLOAD + "=" + id]
+          : ["--label", "herdr.space=" + this.space, "--label", "herdr.tab=" + id];
+        code = (await hc(["run", "--bg", "--json", "--no-parent", "--cwd", root, ...labels,
+          "--label", LABEL + "=" + row.name, "--", tool(), "fetch", row.name, row.tag])).code;
       } catch {}
       // A missing reply does not rule out a successful launch.
       Object.assign(run, { launching: false, failed: code !== null && code !== 0, at: Date.now() });

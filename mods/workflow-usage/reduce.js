@@ -377,6 +377,8 @@ export function burning(recent, most, agents = ["claude", "codex"]) {
 // with no cost at all in the window, by tokens. Copilot's month's, by premium requests.
 function weigher(rows) {
   for (const r of rows) if (r.pr > 0) return (x) => x.pr ?? 0;
+  // Grok's rows without a price have no cost: by cost they would weigh nothing.
+  if (rows.some((r) => r.cost === null && r.T > 0)) return (x) => x.T;
   for (const r of rows) if (r.cost > 0) return (x) => x.cost;
   return (x) => x.T;
 }
@@ -401,13 +403,14 @@ function rank(rows, w) {
   return [...m].sort((a, b) => b[1] - a[1]);
 }
 
-// One agent's weekly limit (`agent`: "claude" or "codex"), at `now`; Copilot's (`agent`
+// One agent's weekly limit (`agent`: "claude", "codex" or "grok", whose `data.grok` the caller
+// puts in from its measurements), at `now`; Copilot's (`agent`
 // "copilot") is its month: the same, with a day a slot, its month's length and its earlier
 // months, and `month: true`, `pr` (the premium requests of its rows) and `entitlement`. Another
 // Claude profile's (`profile`): its own reading and rows, and `profile`.
 export function weekView(data, now, agent = "claude", profile = null) {
   const month = agent === "copilot";
-  const lim = month ? data.copilot : agent === "codex" ? data.codex : profile ? data.claudeProfiles?.[profile] : data.claude;
+  const lim = month ? data.copilot : agent === "codex" ? data.codex : agent === "grok" ? data.grok : profile ? data.claudeProfiles?.[profile] : data.claude;
   const own = profile ? { profile } : {};
   const week = month ? lim?.month : lim?.week;
   const SLOT = month ? DAY_MS : HOUR_MS;
@@ -429,21 +432,43 @@ export function weekView(data, now, agent = "claude", profile = null) {
   const ranked = rank(rows, wt);
   const top = ranked.slice(0, TOP).map(([k]) => k);
   const slot = new Map(top.map((k, i) => [k, i]));
-  const slots = Math.max(1, Math.ceil((upto - start) / SLOT));
+  let slots = Math.max(1, Math.ceil((upto - start) / SLOT));
   const bands = top.length + 1;
-  const per = Array.from({ length: bands }, () => new Float64Array(slots));
+  let per = Array.from({ length: bands }, () => new Float64Array(slots));
   let total = 0, cost = 0, tok = 0, est = 0, pr = 0;
   for (const r of rows) {
-    cost += r.cost; tok += r.T; est += r.est; pr += r.pr ?? 0;
+    cost += r.cost ?? 0; tok += r.T; est += r.est; pr += r.pr ?? 0;
     const v = wt(r);
     if (!v) continue;
     const i = Math.min(slots - 1, Math.max(0, Math.floor((r.t - start) / SLOT)));
     per[slot.get(r.p) ?? top.length][i] += v;
     total += v;
   }
-  const times = [start];
+  let times = [start];
   for (let i = 1; i < slots; i++) times.push(start + i * SLOT);
   times.push(upto);
+  const samples = Array.isArray(week.samples) ? week.samples : [];
+  const readings = [...(Array.isArray(week.trail) ? week.trail : []), ...samples, [lim.at, week.pct]]
+    .filter((x) => Array.isArray(x) && Number.isFinite(x[0]) && Number.isFinite(x[1]) && x[0] > start && x[0] <= upto)
+    .sort((a, b) => a[0] - b[0]);
+  // Grok is measured by hand, at any minute: each reading gets a point of the line, its hour's
+  // weight split by time.
+  if (agent === "grok") {
+    const cuts = readings.map(([t]) => t).filter((t) => t < upto && !times.includes(t));
+    if (cuts.length) {
+      const at = [start], parts = Array.from({ length: bands }, () => []);
+      for (let i = 0; i < slots; i++) {
+        const a = times[i], b = times[i + 1];
+        let from = a;
+        for (const to of [...new Set(cuts.filter((t) => t > a && t < b)), b]) {
+          for (let k = 0; k < bands; k++) parts[k].push(per[k][i] * (to - from) / (b - a));
+          at.push(to);
+          from = to;
+        }
+      }
+      times = at; per = parts; slots = at.length - 1;
+    }
+  }
   // The limit's percentage is not in the rows: the weight so far is scaled to the readings. Where
   // the collector and the statusline kept readings of this week (trail, samples), the curve
   // passes through each of them, the weight between two readings scaled to the rise between
@@ -457,15 +482,12 @@ export function weekView(data, now, agent = "claude", profile = null) {
     for (let i = 0; i < slots; i++) if (t <= times[i + 1]) return C[i] + (C[i + 1] - C[i]) * (t - times[i]) / Math.max(1, times[i + 1] - times[i]);
     return C[slots];
   };
-  const samples = Array.isArray(week.samples) ? week.samples : [];
-  const readings = [...(Array.isArray(week.trail) ? week.trail : []), ...samples, [lim.at, week.pct]]
-    .filter((x) => Array.isArray(x) && Number.isFinite(x[0]) && Number.isFinite(x[1]) && x[0] > start && x[0] <= upto)
-    .sort((a, b) => a[0] - b[0]);
   const restarts = (Array.isArray(week.restarts) ? week.restarts : []).filter((x) => Array.isArray(x) && Number.isFinite(x[0])).map((x) => x[0]);
   const pts = [[start, 0, 0]];
   for (const [t, v] of readings) {
     const last = pts[pts.length - 1];
-    const fall = restarts.some((r) => r > last[0] && r <= t);
+    // Grok's line goes through each of its readings, a lower one too.
+    const fall = agent === "grok" || restarts.some((r) => r > last[0] && r <= t);
     const pv = fall ? Math.min(100, v) : Math.max(last[1], Math.min(100, v));
     if (t === last[0]) { last[1] = pv; continue; }
     if (fall && pv < last[1] && t - 1 > last[0]) pts.push([t - 1, last[1], costAt(t - 1)]);

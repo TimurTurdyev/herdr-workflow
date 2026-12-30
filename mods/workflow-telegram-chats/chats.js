@@ -183,8 +183,8 @@ export class Chats {
   }
 
   copySetup(cx) {
-    if (!this.current() || this.busy || !["setup", "locked"].includes(this.service)) return;
-    cx.write_to_clipboard(quote(tool()) + " setup");
+    if (!this.current() || this.busy || !["setup", "locked", "expired"].includes(this.service)) return;
+    cx.write_to_clipboard(quote(tool()) + (this.service === "expired" ? " reauth" : " setup"));
     this.notice = "copiedSetup";
     cx.notify();
   }

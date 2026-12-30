@@ -2,7 +2,7 @@
 
 A [Herdr](https://herdr.dev/) layout for macOS. Take a bug report from Telegram, split the work between coding agents and check the patch in Git Log.
 
-[Full Setup](FULL-SETUP.md) · [Layout and components v0.1.0](https://github.com/TimurTurdyev/herdr-workflow/releases/tag/v0.1.0) · [Install](INSTALL.md) · [Recipe for agents](RECIPE.md) · [Licenses](ORIGINS.md) · [По-русски](#о-раскладке)
+[Full Setup](FULL-SETUP.md) · [Layout and components v0.3.0](https://github.com/TimurTurdyev/herdr-workflow/releases/tag/v0.3.0) · [Install](INSTALL.md) · [Recipe for agents](RECIPE.md) · [Licenses](ORIGINS.md) · [По-русски](#о-раскладке)
 
 ![A coordinator follows two fixes and a code review in the same window](preview.png)
 
