@@ -41,7 +41,7 @@ const COLLECT = () => `${appHome()}/mods/workflow-usage/collect.mjs`;
 // The limits step waits for the state folder's lock while a collection holds it (up to 15 s).
 const LIMITS_TIMEOUT = 20_000;
 const SNAPSHOT = () => `${home()}/.local/state/herdr-workflow-usage/view.json`;
-const CODEX_SESSIONS = () => `${home()}/.codex/sessions`;
+const CODEX_SESSIONS = (id) => `${home()}/.codex${id ? "-" + id : ""}/sessions`;
 const SIDE_ID = "usage-side", SIDE_H = 62, SIDE_H3 = 84;
 // The block's height for 0 to 5 rows: one more Claude profile, one more row.
 const SIDE_HS = [SIDE_H, SIDE_H, SIDE_H, SIDE_H3, 102, 120];
@@ -73,9 +73,9 @@ export const agentIcon = (agent, size) => (TINT.has(agent) ? svg(ICON[agent]).te
 // The sidebar's rail goes by its width, as in spaces-sidebar.
 const sidebarWidth = () => find(layout(), "sidebar")?.size?.px ?? Infinity;
 
-function snapshotCodex(s) {
-  const w = s?.weeks?.codex;
-  const lx = s?.codex;
+function snapshotCodex(s, id = null) {
+  const w = s?.weeks?.[id ? "codex:" + id : "codex"];
+  const lx = id ? s?.codexProfiles?.[id] : s?.codex;
   const sh = [lx?.primary, lx?.secondary].find((x) => x && x.pct != null && x.resets && x.windowMinutes && x.windowMinutes < 1440);
   return {
     at: lx?.at ?? null,
@@ -102,7 +102,8 @@ export function snapshotLimits(s) {
   const reading = (w) => (w?.at != null ? { at: w.at, pct: w.pct ?? (named && w.stale ? 0 : null), resets: w.end ?? (named ? w.stale ?? null : null), samples: w.samples ?? [], fiveHour: w.fiveHour ?? null } : null);
   const profiles = {};
   for (const [k, w] of Object.entries(s.weeks)) if (k.startsWith("claude:") && reading(w)) profiles[k.slice(7)] = reading(w);
-  return { at: s.at, claude: reading(s.weeks.claude), ...(Object.keys(profiles).length ? { profiles } : {}), codex: snapshotCodex(s), copilot: snapshotCopilot(s) };
+  const codexProfiles = Object.fromEntries(Object.keys(s.codexProfiles ?? {}).map(id => [id, snapshotCodex(s, id)]));
+  return { at: s.at, ...(Object.keys(codexProfiles).length ? { codexProfiles } : {}), claude: reading(s.weeks.claude), ...(Object.keys(profiles).length ? { profiles } : {}), codex: snapshotCodex(s), copilot: snapshotCopilot(s) };
 }
 
 export function publishLimits(s) {
@@ -136,6 +137,8 @@ export default class Glance {
     this.missed = {};      // answers of the limits step in a row without the account
     this.codex = null;     // { week, short, at, read }: the session file's or the snapshot's, by codexPick; `read`: when it was last looked up
     this.codexKeep = { week: null, short: null }; // codexPick's held readings and resets, by kind
+    this.codexProfiles = Object.create(null);
+    this.profileKeep = new Map();
     this.codexAt = 0;
     this.copilot = null;   // its month: the limits step's or the snapshot's, the newer
     this.dashboardAt = 0;
@@ -159,6 +162,9 @@ export default class Glance {
     this.dashboardAt = update.at;
     this.reading = newer(this.reading, update.claude);
     for (const [id, r] of Object.entries(update.profiles ?? {})) this.profiles[id] = newer(this.profiles[id], r);
+    for (const [id, r] of Object.entries(update.codexProfiles ?? {})) {
+      if (measured(r) && (r.at ?? 0) >= (this.codexProfiles[id]?.at ?? 0)) this.codexProfiles[id] = { ...r, read: update.at };
+    }
     const codex = measured(update.codex);
     if (codex && (codex.at ?? 0) >= (this.codex?.at ?? 0)) {
       this.codex = { ...codex, read: update.at };
@@ -185,12 +191,13 @@ export default class Glance {
     try {
       const checkCodex = forceCodex || !this.codex || now - this.codexAt >= CODEX_EVERY;
       const on = (id) => agentOn(shared, id);
-      const step = on("claude") || on("copilot") ? this.readLimits(on) : Promise.resolve(undefined);
-      const [local, profiles, codex, copilot] = await Promise.all([
+      const step = on("claude") || on("copilot") || on("codex") ? this.readLimits(on) : Promise.resolve(undefined);
+      const [local, profiles, codex, copilot, extra] = await Promise.all([
         on("claude") ? step.then((l) => this.readClaude(l)) : null,
         on("claude") ? step.then((l) => this.readProfiles(l)) : {},
         !on("codex") ? null : checkCodex ? this.readCodex() : this.codex,
         on("copilot") ? step.then((l) => this.readCopilot(l)) : null,
+        on("codex") ? step.then((l) => this.readCodexProfiles(l, forceCodex)) : null,
       ]);
       if (this.syncDashboard(Date.now())) cx.notify();
       // A dashboard collection or a manual refresh can finish while a poll is in flight.
@@ -210,6 +217,21 @@ export default class Glance {
         // The file's own time has whole seconds only: the known peak of the same week is kept.
         if (local.resets === this.reading?.resets) local.pct = Math.max(local.pct, this.reading.pct);
         this.reading = local;
+      }
+      if (!on("codex")) {
+        this.codexProfiles = Object.create(null);
+        this.profileKeep.clear();
+      } else if (extra) {
+        for (const id of new Set([...Object.keys(this.codexProfiles), ...Object.keys(extra)])) {
+          const key = "codex:" + id;
+          this.missed[key] = extra[id] ? 0 : (this.missed[key] ?? 0) + 1;
+          if (extra[id]) this.codexProfiles[id] = extra[id];
+          else if (this.missed[key] >= GONE_AFTER) {
+            delete this.codexProfiles[id];
+            delete this.missed[key];
+            this.profileKeep.delete(id);
+          }
+        }
       }
       this.codex = codex;
       this.copilot = copilot;
@@ -232,7 +254,10 @@ export default class Glance {
   updateShown(now) {
     const on = (id) => agentOn(shared, id);
     const profiles = on("claude") ? Object.keys(this.profiles ?? {}).sort().map((id) => ({ id, reading: this.profiles[id] })) : [];
-    const shown = widgetRows(on("claude") ? this.reading : null, on("codex") ? this.codex : null, now, on("copilot") && !this.copilot?.unlimited ? this.copilot : null, profiles);
+    const others = on("codex") ? Object.keys(this.codexProfiles).sort().map((id, i) => ({
+      id, label: "Codex " + (shared("names.hidden") ? i + 1 : id), reading: this.codexProfiles[id],
+    })) : [];
+    const shown = widgetRows(on("claude") ? this.reading : null, on("codex") ? this.codex : null, now, on("copilot") && !this.copilot?.unlimited ? this.copilot : null, profiles, others);
     const sig = JSON.stringify(shown);
     if (sig === this.sig) return false;
     this.sig = sig;
@@ -244,7 +269,7 @@ export default class Glance {
   // could not run (no node).
   async readLimits(on) {
     try {
-      const flags = ["claude", "copilot"].filter((a) => !on(a)).map((a) => `--no-${a}`);
+      const flags = ["claude", "copilot", "codex"].filter((a) => !on(a)).map((a) => `--no-${a}`);
       const r = await exec("node", [COLLECT(), "--limits", ...flags], { timeout: LIMITS_TIMEOUT });
       return r.code === 0 ? JSON.parse(r.stdout)?.limits ?? undefined : undefined;
     } catch {
@@ -289,25 +314,39 @@ export default class Glance {
 
   // Codex's reading: the newest session file's or the snapshot's, per window kind (codexPick).
   // A file with no reading yet, or a failed look, leaves the known one.
-  async readCodex() {
-    let file = null, snap = measured(shared(DASHBOARD_LIMITS)?.codex);
+  async readCodex(id = null, known = this.codex, keep = this.codexKeep) {
+    const dashboard = shared(DASHBOARD_LIMITS);
+    let file = null, snap = measured(id ? dashboard?.codexProfiles?.[id] : dashboard?.codex);
     try {
-      const r = await sh(["-c", CODEX_READ, "sh", CODEX_SESSIONS()], { timeout: 5000 });
+      const r = await sh(["-c", CODEX_READ, "sh", CODEX_SESSIONS(id)], { timeout: 5000 });
       if (r.code === 0 && r.stdout.trim()) file = measured(codexLast(r.stdout));
     } catch {}
-    if (!file && this.codex) return this.codex;
+    if (!file && known) return known;
     if (!snap) {
-      try { snap = measured(snapshotCodex(JSON.parse(await readTextFile(SNAPSHOT()) ?? "null"))); } catch {}
+      try { snap = measured(snapshotCodex(JSON.parse(await readTextFile(SNAPSHOT()) ?? "null"), id)); } catch {}
     }
     if (!file && !snap) return null;
     const pick = (k) => {
-      const x = codexPick(file && { at: file.at, r: file[k] }, snap && { at: snap.at, r: snap[k] }, this.codexKeep[k]);
-      this.codexKeep[k] = x.keep;
+      const x = codexPick(file && { at: file.at, r: file[k] }, snap && { at: snap.at, r: snap[k] }, keep[k]);
+      keep[k] = x.keep;
       if (k !== "week" || !x.r) return x.r;
       const at = x.r === file?.week ? file.at : snap?.at;
-      return sampledCodexWeek(x.r, at, [snap?.week, this.codex?.week], x.keep?.cut);
+      return sampledCodexWeek(x.r, at, [snap?.week, known?.week], x.keep?.cut);
     };
     return { week: pick("week"), short: pick("short"), at: Math.max(file?.at ?? 0, snap?.at ?? 0) || null, read: file ? Date.now() : snap.read ?? null };
+  }
+
+  async readCodexProfiles(limits, refresh) {
+    if (limits === undefined) return null;
+    const out = Object.create(null);
+    for (const id of limits.codexIds ?? []) {
+      if (!id || /[\\/]/.test(id)) continue;
+      const known = this.codexProfiles[id] ?? null;
+      if (!this.profileKeep.has(id)) this.profileKeep.set(id, { week: null, short: null });
+      const due = refresh || !known?.read || Date.now() - known.read >= CODEX_EVERY;
+      out[id] = due ? await this.readCodex(id, known, this.profileKeep.get(id)) : known;
+    }
+    return out;
   }
 
   // Copilot's reading: the limits step's (its user cache), or the dialog's when newer.
@@ -372,7 +411,7 @@ export default class Glance {
     const t = theme(), ru = language() === "ru", narrow = sidebarWidth() < 160;
     const basic = this.basic.rows(cx);
     const quota = checking() ? null : this.quota.read(cx);
-    const source = { claude: this.reading, profiles: this.profiles, codex: this.codex, copilot: this.copilot };
+    const source = { claude: this.reading, profiles: this.profiles, codex: this.codex, codexProfiles: this.codexProfiles, copilot: this.copilot };
     const rows = accounts(source, agentsOn(shared), basic, quota, Date.now(), shared("names.hidden") === true, ru);
     const period = shared("workflow-usage.period") === "short" ? "short" : "week";
     const title = period === "week" ? (ru ? "Неделя" : "Week") : (ru ? "5 часов" : "5 hours");

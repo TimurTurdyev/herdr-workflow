@@ -262,7 +262,7 @@ export function short(b, now) {
 // profiles: the other Claude profiles' readings, [{ id, reading }] (a reading as `claude`): a row
 // each after the default one's, named by the profile, its `key` "claude:<id>"; the default one's
 // is then named "default", and a Claude window past its reset stays as free.
-export function widgetRows(claude, codex, now, copilot = null, profiles = []) {
+export function widgetRows(claude, codex, now, copilot = null, profiles = [], codexProfiles = []) {
   const old = (x) => x?.at != null && now - x.at > 6 * HOUR_MS;
   const blocks = [];
   const named = profiles.length > 0;
@@ -278,10 +278,14 @@ export function widgetRows(claude, codex, now, copilot = null, profiles = []) {
   }
   add("codex", "codex", "Codex", codex?.week, WEEK_MS);
   if (codex?.short) add("codex", "codex", `Codex ${dur(codex.short.windowMs)}`, codex.short, codex.short.windowMs);
+  for (const { id, label, reading } of codexProfiles) {
+    add("codex:" + id, "codex", label, reading.week, WEEK_MS);
+    if (reading.short) add("codex:" + id, "codex", label + " " + dur(reading.short.windowMs), reading.short, reading.short.windowMs);
+  }
   if (copilot?.resets && copilot.start) add("copilot", "copilot", "Copilot", copilot, copilot.resets - copilot.start);
   const ranked = byDanger(blocks, (x) => x.b);
   const rows = [];
-  const readings = new Map([["claude", claude], ...profiles.map((p) => [`claude:${p.id}`, p.reading]), ["codex", codex?.week], ["copilot", copilot]]);
+  const readings = new Map([["claude", claude], ...profiles.map((p) => [`claude:${p.id}`, p.reading]), ["codex", codex?.week], ...codexProfiles.map(p => ["codex:" + p.id, p.reading.week]), ["copilot", copilot]]);
   for (const [key, reading] of readings) {
     const worst = ranked.find((x) => x.key === key);
     if (!worst) continue;

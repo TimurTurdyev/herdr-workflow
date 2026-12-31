@@ -29,14 +29,20 @@ export function accounts(source, enabled, basic, quota, now, hidden, ru) {
     ids.forEach((id, i) => profile("claude:" + id, hidden ? "Claude " + (i + 1) : id, source.profiles[id]));
   }
   if (enabled.includes("codex")) {
-    const c = source.codex, short = c?.short;
-    const row = add("codex", "Codex", c?.at ?? c?.week?.at);
-    // An idle session file is not an old reading; one not looked up for hours is.
-    row.old = c?.read != null && !fresh(c.read);
-    row.week = measure(c?.week, WEEK_MS, fresh(row.at));
-    const block = measure(short, short?.windowMs, short?.windowMs === SHORT && fresh(row.at));
-    if (block && short.windowMs === SHORT) row.short = block;
-    else if (block) row.extra.push({ label: Math.round(short.windowMs / 60000) + (ru ? " мин" : " min"), block });
+    const profile = (key, label, c) => {
+      const short = c?.short;
+      const row = add(key, label, c?.at ?? c?.week?.at);
+      // An idle session file is not an old reading; one not looked up for hours is.
+      row.old = c?.read != null && !fresh(c.read);
+      row.week = measure(c?.week, WEEK_MS, fresh(row.at));
+      const block = measure(short, short?.windowMs, short?.windowMs === SHORT && fresh(row.at));
+      if (block && short.windowMs === SHORT) row.short = block;
+      else if (block) row.extra.push({ label: Math.round(short.windowMs / 60000) + (ru ? " мин" : " min"), block });
+    };
+    profile("codex", "Codex", source.codex);
+    Object.keys(source.codexProfiles ?? {}).sort().forEach((id, i) => {
+      profile("codex:" + id, "Codex " + (hidden ? i + 1 : id), source.codexProfiles[id]);
+    });
   }
   if (enabled.includes("copilot") && source.copilot) {
     const c = source.copilot;

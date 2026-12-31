@@ -55,7 +55,7 @@ import { AGENTS as AGENT_LIST, AGENT_IDS, agentsOn } from "./usage-agents.js";
 
 const HERE = () => `${appHome()}/mods/workflow-usage`;
 const SNAPSHOT = () => `${home()}/.local/state/herdr-workflow-usage/view.json`;
-const SNAPSHOT_V = 6;
+const SNAPSHOT_V = 7;
 const collectDevcontainers = () => shared("workflow-usage.collectDevcontainers") !== false;
 // Which models are other, and what they cost, by the person's say in Power Tools Settings
 // (model-rules.js).
@@ -197,7 +197,7 @@ const windowOf = (w) => (w?.month ? w.end - w.start : WEEK_MS);
 const lidAgent = (lid) => { const i = lid.indexOf(":"); return i < 0 ? lid : lid.slice(0, i); };
 // The limits of `weeks` in the order shown: Claude's (the default profile, then the others by
 // name), Codex's, Copilot's.
-const lidsOf = (weeks) => AGENT_IDS.flatMap((a) => (a === "claude" ? Object.keys(weeks ?? {}).filter((k) => lidAgent(k) === "claude").sort() : weeks?.[a] ? [a] : []));
+const lidsOf = (weeks) => AGENT_IDS.flatMap((a) => ((a === "claude" || a === "codex") ? Object.keys(weeks ?? {}).filter((k) => lidAgent(k) === a).sort() : weeks?.[a] ? [a] : []));
 // "Claude", "Claude team"; the default profile is "Claude default" beside other profiles.
 function limitName(lid, weeks) {
   const a = lidAgent(lid), pf = lid.slice(a.length + 1);
@@ -475,6 +475,7 @@ export default class Usage extends View {
         for (const id of Object.keys(data.claudeProfiles ?? {}).sort()) weeks[limitId("claude", id)] = weekView(data, now, "claude", id);
       }
       if (data.codex) weeks.codex = weekView(data, now, "codex");
+      for (const id of Object.keys(data.codexProfiles ?? {}).sort()) weeks[limitId("codex", id)] = weekView(data, now, "codex", id);
       if (data.copilot) weeks.copilot = weekView(data, now, "copilot");
       // Grok's week is drawn as of its last measurement: what came after it is no reading.
       data.grok = grokLimit(grokNow, now);
@@ -494,7 +495,7 @@ export default class Usage extends View {
       const used = new Set(claims);
       for (const w of Object.values(weeks)) { for (const k of w.top) used.add(k); for (const [k] of w.pts ?? []) used.add(k); }
       for (const r of Object.values(ranges)) { for (const p of r.projects) used.add(p.key); for (const s of r.biggest) used.add(s.p); }
-      const profileLids = Object.keys(weeks).filter((k) => k.startsWith("claude:"));
+      const profileLids = Object.keys(weeks).filter((k) => k.includes(":"));
       const burnLids = ["claude", ...profileLids, "codex", ...(weeks.copilot ? ["copilot"] : []), ...(weeks.grok ? ["grok"] : [])];
       const burn = data.hasRecent ? burning(data.recent, BURNING_MOST, burnLids) : null;
       for (const b of Object.values(burn ?? {})) for (const x of b.rows) used.add(x.p);
@@ -503,12 +504,13 @@ export default class Usage extends View {
       // `took`: how long this collection's steps took, and the slowest draw since the dialog
       // opened, in ms. Only read by people.
       const took = { run: tRun - t0, parse: tParse - tRun, reduce: tReduce - tParse, rows: data.rows.length, render: this.drawMost };
-      const lx = data.codex;
+      const windows = (x) => ({ at: x.at, plan: x.plan ?? null, primary: x.primary ?? null, secondary: x.secondary ?? null });
       // `agents`: the agents that were on (usage-agents.js), so the next open shows no other's.
       const snap = {
         v: SNAPSHOT_V, at: now, tz: data.tz, collectDevcontainers: withDevcontainers, agents: on, rules: rulesSig(rules, prices), weeks, claims,
         grok: grokSignature(grokNow, now),
-        codex: lx ? { at: lx.at, plan: lx.plan ?? null, primary: lx.primary ?? null, secondary: lx.secondary ?? null } : null,
+        codex: data.codex ? windows(data.codex) : null,
+        codexProfiles: Object.fromEntries(Object.entries(data.codexProfiles ?? {}).map(([id, x]) => [id, windows(x)])),
         ranges, year, projects, machines: status,
         blocked: data.blocked, docker: data.docker, hasTop: data.top.length > 0, recent: burn, took, folds: this.folds,
       };
@@ -764,7 +766,7 @@ export default class Usage extends View {
     const s = this.snap;
     const now = s?.at ?? Date.now();
     const weeks = s?.weeks ?? {};
-    const lx = s?.codex;
+    const codexOf = (lid) => lid === "codex" ? s?.codex : s?.codexProfiles?.[lid.slice(6)];
     let verdicts = [];
     const rulers = [];
     const lids = lidsOf(weeks);
@@ -783,17 +785,21 @@ export default class Usage extends View {
       if (!b && grouped && agent === "claude" && w?.stale) rulers.push({ id: `${lid}-week`, agent, lid, week: true, name: windowName(lid, weeks), plan: null, block: freeBlock(0, w.stale, now), view: w });
       if (b) {
         verdicts.push({ agent, lid, level: b.level, block: b, ...verdict(limitName(lid, weeks), b, w.burst, now) });
-        const pl = agent === "codex" ? plan(lx?.plan) : agent === "copilot" && w.entitlement ? requests(w.entitlement) : null;
+        const pl = agent === "codex" ? plan(codexOf(lid)?.plan) : agent === "copilot" && w.entitlement ? requests(w.entitlement) : null;
         rulers.push({ id: `${lid}-week`, agent, lid, week: true, name: windowName(lid, weeks), plan: pl, block: b, view: w });
       }
       if (grouped && agent === "claude") fiveHours(lid);
     }
     // The shorter windows, when there is a reading of one.
     if (!grouped) fiveHours("claude");
-    for (const x of [lx?.primary, lx?.secondary]) {
-      if (!x || x.pct == null || !x.resets || !x.windowMinutes || x.windowMinutes >= 10080) continue;
-      const b = limitBlock(x.pct, x.resets, x.windowMinutes * 60_000, now);
-      if (b) rulers.push({ id: `codex-${x.windowMinutes}`, agent: "codex", lid: "codex", week: false, name: x.windowMinutes === 300 ? "Codex 5 hours" : `Codex ${dur(x.windowMinutes * 60_000)}`, plan: null, block: b, windowMs: x.windowMinutes * 60_000 });
+    for (const lid of lids.filter((k) => lidAgent(k) === "codex")) {
+      const lx = codexOf(lid);
+      for (const x of [lx?.primary, lx?.secondary]) {
+        if (!x || x.pct == null || !x.resets || !x.windowMinutes || x.windowMinutes >= 10080) continue;
+        const b = limitBlock(x.pct, x.resets, x.windowMinutes * 60_000, now);
+        const label = x.windowMinutes === 300 ? "5 hours" : dur(x.windowMinutes * 60_000);
+        if (b) rulers.push({ id: `${lid}-${x.windowMinutes}`, agent: "codex", lid, week: false, name: `${limitName(lid, weeks)} ${label}`, plan: null, block: b, windowMs: x.windowMinutes * 60_000 });
+      }
     }
     // More than three weekly limits: the verdicts of the three most in danger, in the limits' order.
     if (verdicts.length > 3) { const most = byDanger(verdicts).slice(0, 3); verdicts = verdicts.filter((v) => most.includes(v)); }
@@ -1774,9 +1780,10 @@ export default class Usage extends View {
       ]));
       if (this.folds[agent]) return;
       // Claude's profiles, when there are others than the default one: their tokens add up to the group's.
-      if (agent === "claude" && rv.cprofiles?.length) {
-        const most = rv.cprofiles[0].share || 1;
-        for (const x of rv.cprofiles) {
+      const profiles = agent === "claude" ? rv.cprofiles : agent === "codex" ? rv.xprofiles : null;
+      if (profiles?.length) {
+        const most = profiles[0].share || 1;
+        for (const x of profiles) {
           list.child(this.barRow(t, {
             name: [div().min_w(0).truncate().child(x.id && this.hidden() ? alias.project(x.id) : x.id ?? "default"), div().flex_none().text_size(LABEL).text_color(t.dim).child(x.cost > 0 ? `profile, ${money(x.cost, x.est)}` : "profile")],
             indent: CHILD, bar: x.share / most, T: x.T, part: x.share,

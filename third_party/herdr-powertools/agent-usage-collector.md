@@ -21,8 +21,8 @@ Flags:
                   limits and models out of the answer (kept on disk)
   --docker-timeout <ms>  how long docker may take to answer (default 3000; a copy gets 10 times that)
   --pretty        indent the JSON
-  --limits        only Claude's limits (the statusline's file and limits.json) and Copilot's
-                  (its user cache): the sidebar widget's poll, which must cost no more than that
+  --limits        Claude and Copilot quota caches plus codexIds for the sidebar.
+                  Session files are not opened by this poll.
 
 Environment:
   GROK_HOME            where Grok keeps its sessions (default <home>/.grok), when --home is not given
@@ -145,3 +145,43 @@ reading, the reading before it], and two points that a later rise never moves (t
 reading and the one that confirmed it), so the trail read again says the same.
 Keep recent readings, including flat ones, for the chart's burst projection. One per minute
 bounds the snapshot even when many sessions report the same account limit.
+
+## Codex profiles
+
+The default profile reads `~/.codex`. Each `~/.codex-<id>` with sessions or archived_sessions
+gets a separate source. The first path to a session directory wins, starting with the default.
+The collector groups events by profile before deduplication and keeps the extra weekly trails
+in limits-codex-profiles.json. Rows, sessions and recent usage carry the profile suffix.
+The full document exposes the named readings under `limits.codexProfiles[id]`. The sidebar
+uses `limits.codexIds` to poll active session folders independently.
+
+## Claude weekly resets
+
+Each Claude session writes its own latest reading to the status line cache. A redraw can
+restore a lower number from an idle session. A genuine quota reset can also lower the
+number without moving the end of the weekly window.
+
+When the status line tracks individual sessions in `week.seen`, the collector uses the
+reported peak. A drop of at least `CHECK_POINTS` counts as a restart at the first new
+sample. A rise back into the previous range is accepted from a session whose reading has
+changed since the previous poll. A newly observed session may still carry an old reading.
+
+Without session tracking, the collector holds a possible restart until a second write
+at least `CONFIRM_MS` later confirms it. It applies the same check to a rebound within
+the old range. Conflicting readings cancel the pending change. The trail records the
+first lower reading's time and the previous percentage. Samples before a restart are
+ignored unless they exceed the previous peak.
+
+## Plugin evaluations
+
+`claude plugin eval` stores its transcripts outside the project. Its aggregate result
+files include costs and turn counts. The temporary trace holds token counts and can
+disappear after the run. The collector saves these counts in `evals.json` and reuses
+them while the result file is unchanged.
+
+## Copilot quota cache
+
+The CLI stopped including quota snapshots in session files after 1.0.108. The collector
+uses the latest plan response in `copilot-user-cache.json`, with two comment lines before
+the JSON object. The response includes the monthly reset and premium interactions across
+Copilot clients. Older session snapshots serve as a fallback.

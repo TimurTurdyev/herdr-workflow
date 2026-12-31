@@ -2,7 +2,7 @@
 
 A [Herdr](https://herdr.dev/) layout for macOS. Take a bug report from Telegram, split the work between coding agents and check the patch in Git Log.
 
-[Full Setup](FULL-SETUP.md) · [Layout and components v0.3.0](https://github.com/TimurTurdyev/herdr-workflow/releases/tag/v0.3.0) · [Install](INSTALL.md) · [Recipe for agents](RECIPE.md) · [Licenses](ORIGINS.md) · [По-русски](#о-раскладке)
+[Full Setup](FULL-SETUP.md) · [Layout and components v0.4.0](https://github.com/TimurTurdyev/herdr-workflow/releases/tag/v0.4.0) · [Install](INSTALL.md) · [Recipe for agents](RECIPE.md) · [Licenses](ORIGINS.md) · [По-русски](#о-раскладке)
 
 ![A coordinator follows two fixes and a code review in the same window](preview.png)
 
@@ -13,6 +13,10 @@ A [Herdr](https://herdr.dev/) layout for macOS. Take a bug report from Telegram,
 “I tapped Pay twice.” The UI agent locks the button. The reviewer tries two requests at once and still gets a duplicate. The coordinator sends that test to the API agent.
 
 Click a name on the left to join that terminal. **Needs you** flags a decision in another project. **Usage → Executors** shows who took each task, how long it took to report back and what changed on the account during that time. Other jobs can spend the same quota.
+
+## Track Codex profiles
+
+**Usage** reads local sessions from `~/.codex` and `~/.codex-<name>`. For example, sessions under `~/.codex-studio` appear as **Codex studio**. Each profile has its own weekly chart and, when reported, a five-hour limit. You can use this feature without Chain.
 
 ## From Telegram to a task
 
@@ -51,6 +55,8 @@ Original Workflow code is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOT
 В демонстрационном проекте покупатель дважды нажал «Оплатить» и получил два заказа. В [Telegram](screenshots/telegram.png) выбираем два сообщения и копируем запрос агенту. [Координатор](preview.png) делит работу между исполнителями и отправляет задачу на независимую проверку. В [Git Log](screenshots/git.png) выбираем репозиторий, находим коммит в графе веток и открываем изменения файла.
 
 На иллюстрациях вымышленные данные. Для координации нужен `chain`, для Telegram нужен `workflow-chat`. Оба входят в [Full Setup](FULL-SETUP.md). Поиск, редактор и история Git работают и без них.
+
+В разделе **Расход** видны профили Codex с локальными сеансами в `~/.codex` и `~/.codex-<имя>`. Например, для `~/.codex-studio` появится строка **Codex studio**. У каждого профиля свой график недели. Лимит за пять часов появится, если Codex записал его в сеанс. Для этого не нужен chain.
 
 ## Как открыть
 

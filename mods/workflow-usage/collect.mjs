@@ -1,13 +1,13 @@
 // Herdr Workflow build: names of mods, keys and state folders were changed from the source.
 // Modified from Herdr Power Tools 2905dda. Node >= 18, also sent as one node -e argument.
 // Full reference: third_party/herdr-powertools/agent-usage-collector.md.
-// --help lists the flags. --limits reads only widget quota caches. --no-<agent> hides saved
+// --limits reads quota caches and Codex profile names. --no-<agent> hides saved
 // history too. --home isolates all sources from environment overrides (GROK_HOME,
 // COPILOT_HOME, COPILOT_CACHE_HOME). HERDR_USAGE_DOCKER is a JSON argv override for Docker.
 //
 // v3 rows group replies and disjoint tokens (in, out, cr, cw) by local day/hour, agent,
 // place, project, model and subagent. Costs are USD or null; Codex and Grok mark estimates.
-// Copilot counts premium requests in pr. Claude profiles carry profile and keep separate state.
+// Copilot counts premium requests in pr. Claude and Codex profiles keep separate state.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -315,6 +315,30 @@ function expandHome(p, home) {
   return path.resolve(p);
 }
 
+function codexProfiles(home) {
+  const root = path.join(home, '.codex');
+  const seen = new Set();
+  const profiles = [];
+  let names = [];
+  try { names = fs.readdirSync(home, { withFileTypes: true }); } catch {}
+  const extra = names.filter((e) => e.name.startsWith('.codex-') && e.name.length > 7)
+    .sort((a, b) => Number(a.isSymbolicLink()) - Number(b.isSymbolicLink()) || (a.name < b.name ? -1 : 1));
+  for (const dir of [root, ...extra.map((e) => path.join(home, e.name))]) {
+    const roots = [];
+    for (const sub of ['sessions', 'archived_sessions']) {
+      const folder = path.join(dir, sub);
+      if (!isDir(folder)) continue;
+      let real;
+      try { real = fs.realpathSync(folder); } catch { continue; }
+      if (seen.has(real)) continue;
+      seen.add(real);
+      roots.push(folder);
+    }
+    if (roots.length) profiles.push({ id: dir === root ? null : path.basename(dir).slice(7), roots });
+  }
+  return profiles;
+}
+
 // ~/.claude (id null) and each ~/.claude-<id> with projects, by name; a link to one already there is none.
 function claudeProfiles(home) {
   const real = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
@@ -335,7 +359,7 @@ function findSources(home, copilotHome = path.join(home, '.copilot'), off = []) 
     if (r.length) src.push({ id: src.length, agent, where: 'host', box: null, project: null, roots: r, files: [], bytes: 0, ...more });
   };
   for (const p of claudeProfiles(home)) add('claude', [path.join(p.dir, 'projects')], pf({ profile: p.id }));
-  add('codex', [path.join(home, '.codex', 'sessions'), path.join(home, '.codex', 'archived_sessions')]);
+  if (!off.includes('codex')) for (const p of codexProfiles(home)) add('codex', p.roots, pf({ profile: p.id }));
   add('copilot', [path.join(copilotHome, 'session-state')]);
   for (const s of src) {
     for (const r of s.roots) walk(r, s.files);
@@ -840,15 +864,7 @@ async function readContainers(stateDir, timeout, agents = ['claude', 'codex']) {
   return { status: 'ok', sources, entries, ms: Date.now() - t0 };
 }
 
-// ---------------------------------------------------------------- plugin evals
-//
-// `claude plugin eval` gives each run a config folder of its own, so its transcripts never reach
-// ~/.claude/projects. What a run spent is in the result file the harness keeps under the plugin's
-// project, <project>/<eval dir>/results/.../aggregate-result.json (schemaVersion 1): its cost, the
-// judge's included, and its turns. Its tokens are only in its trace, which lives as long as the
-// temp folder kept with --keep-temp. <state>/evals.json keeps every result file's runs and what
-// each trace gave, so a trace is read once, its tokens outlive it, and an unchanged file (a project
-// can hold 2,500 of them) is never parsed again.
+// Plugin evals keep their transcripts outside the project. Cache their tokens before the trace expires.
 
 const EVALS_V = 1; // evals.json
 const EVAL_DEPTH = 4; // folders under results/ a result file can be in (--output-dir: <suite>/<case>/)
@@ -1119,7 +1135,7 @@ class Collector {
     const total = info.total_token_usage ? info.total_token_usage.total_tokens : undefined;
     if (total !== undefined && total === st.prevTotal) return; // repeats the previous event
     if (total !== undefined) st.prevTotal = total;
-    st.events.push({ ts, fp: JSON.stringify([info.total_token_usage ?? null, last]), model: st.model, u: last });
+    st.events.push({ ts, fp: JSON.stringify([src.profile ?? null, info.total_token_usage ?? null, last]), model: st.model, u: last });
   }
 
   copilotFile(src, file) {
@@ -1244,6 +1260,56 @@ const sessKey = (r) => [r.d, r.agent, r.where, r.box, r.project].join(SEP) + ofP
 const weight = (m) => m.in + 5 * m.out + 0.1 * m.cr + 1.25 * m.cw5 + 2 * m.cw1h;
 const round6 = (x) => Math.round(x * 1e6) / 1e6;
 
+function codexReadings(xfiles, now) {
+  // Every reading of the weekly window, grouped by its reset (codexWindows), is that window's
+  // trail (codexTrail): at most one point an hour, only a rise but at a reset of the limit.
+  let codexLimits = null;
+  const codexWindows = [];
+  const firstFile = new Map(); // fingerprint -> [minTs, file]
+  for (const st of xfiles) for (const l of st.limits) {
+    const f = firstFile.get(l.fp);
+    if (!f || l.ts < f[0]) firstFile.set(l.fp, [l.ts, st.file]);
+  }
+  let newest = null;
+  const weekly = [];
+  for (const st of xfiles) st.limits.forEach((l, i, a) => {
+    const near = (j) => j >= 0 && j < a.length && Math.abs(a[j].ts - l.ts) <= CODEX_BURST_MS;
+    l.copy = near(i - 1) || near(i + 1);
+  });
+  for (const st of xfiles) for (const l of st.limits) {
+    if (firstFile.get(l.fp)[1] !== st.file || l.copy || codexOwnLimit(l.rl)) continue;
+    if (!newest || l.ts > newest.ts) newest = l;
+    const w = [l.rl.primary, l.rl.secondary].find((x) => x && typeof x === 'object' && x.window_minutes === CODEX_WEEK_MIN && typeof x.used_percent === 'number' && typeof x.resets_at === 'number');
+    if (w) weekly.push([l.ts, w.used_percent, w.resets_at * 1000]);
+  }
+  weekly.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  for (const [ts, pct, resets] of weekly) {
+    let win = codexWindows.find((x) => Math.abs(x.resets - resets) <= CODEX_JITTER_MS);
+    if (!win) { win = { resets, points: [] }; codexWindows.push(win); }
+    win.points.push([ts, pct]);
+  }
+  for (const win of codexWindows) Object.assign(win, codexTrail(win.points, now));
+  if (newest) {
+    const w = (p) => (p && typeof p === 'object' ? {
+      pct: typeof p.used_percent === 'number' ? p.used_percent : null,
+      windowMinutes: typeof p.window_minutes === 'number' ? p.window_minutes : null,
+      resets: typeof p.resets_at === 'number' ? p.resets_at * 1000 : null,
+    } : null);
+    codexLimits = { at: newest.ts, plan: newest.rl.plan_type ?? null, primary: w(newest.rl.primary), secondary: w(newest.rl.secondary) };
+    const wk = [codexLimits.primary, codexLimits.secondary].find((x) => x && x.windowMinutes === CODEX_WEEK_MIN && x.resets !== null && x.pct !== null);
+    const win = wk ? codexWindows.find((x) => Math.abs(x.resets - wk.resets) <= CODEX_JITTER_MS) : null;
+    if (wk && win) {
+      codexLimits.week = { pct: win.pct, resets: wk.resets, trail: win.trail, restarts: win.restarts, samples: win.samples };
+      win.current = true;
+    }
+  }
+  if (codexLimits) {
+    const trails = Object.fromEntries(codexWindows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail]));
+    codexLimits.weeks = earlierCodexWeeks(trails, codexLimits.week ? String(codexWindows.find((w) => w.current).resets) : null);
+  }
+  return { codexLimits, codexWindows };
+}
+
 // The recent end of the weekly trail keeps its bursts, including the peak before a reset.
 function codexTrail(points, now = Infinity) {
   const trail = [], restarts = [], samples = [];
@@ -1311,15 +1377,7 @@ function earlierCodexWeeks(weeks, current) {
   return earlierWeeks(prior, current);
 }
 
-// evals: (the folders host sessions started in) → readEvals()'s answer, or null for none.
-// ---------------------------------------------------------------- Copilot's quota cache
-//
-// Copilot CLI keeps the account's last answer about its plan in copilot-user-cache.json: two `//`
-// lines, then { copilotUserCache: { <login>: { retrievedAt, response } } }, a response with
-// quota_snapshots.premium_interactions (percent_remaining, entitlement, unlimited, timestamp_utc)
-// and quota_reset_date_utc. It counts every Copilot client's use up to its time. The CLI stopped
-// writing the snapshot into its session files after 1.0.108 (issue #42): this is the month's
-// reading now, those a fallback. No network: only what Copilot wrote.
+// Recent Copilot versions store their quota in copilot-user-cache.json instead of session files.
 
 function copilotCacheFile(home, env) {
   if (env && process.env.COPILOT_CACHE_HOME) return path.join(path.resolve(process.env.COPILOT_CACHE_HOME), 'copilot-user-cache.json');
@@ -1625,7 +1683,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
     const meta = st.meta || {};
     const src = meta.source;
     const sub = !!(src && typeof src === 'object' && src.subagent) || meta.thread_source === 'subagent';
-    const base = from({ agent: 'codex', where: st.src.where, box: st.src.box, project: st.src.project || mapProject(st.raw) }, st.raw);
+    const base = from({ agent: 'codex', ...pf(st.src), where: st.src.where, box: st.src.box, project: st.src.project || mapProject(st.raw) }, st.raw);
     const sid = `${st.src.id}:${meta.session_id || meta.id || path.basename(st.file, '.jsonl')}`;
     for (const ev of st.events) {
       const b = best.get(ev.fp);
@@ -1641,7 +1699,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
       add(base, m, null, sid);
       let x = xtops.get(sid);
       if (!x) {
-        x = { agent: 'codex', sessionId: meta.session_id || meta.id || path.basename(st.file, '.jsonl'), project: base.project, where: base.where, box: base.box, title: null,
+        x = { agent: 'codex', ...pf(st.src), sessionId: meta.session_id || meta.id || path.basename(st.file, '.jsonl'), project: base.project, where: base.where, box: base.box, title: null,
           first: Infinity, last: -Infinity, n: 0, tok: 0, subTok: 0, cost: null, models: new Map(), use: new Map() };
         xtops.set(sid, x);
       }
@@ -1717,51 +1775,15 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
 
   // --- Codex limits: the newest event carrying them, replays of other files' events left out, and
   // copies of another thread's history (CODEX_BURST_MS) and a model's own limits too.
-  // Every reading of the weekly window, grouped by its reset (codexWindows), is that window's
-  // trail (codexTrail): at most one point an hour, only a rise but at a reset of the limit.
-  let codexLimits = null;
-  const codexWindows = [];
-  {
-    const firstFile = new Map(); // fingerprint -> [minTs, file]
-    for (const st of xfiles) for (const l of st.limits) {
-      const f = firstFile.get(l.fp);
-      if (!f || l.ts < f[0]) firstFile.set(l.fp, [l.ts, st.file]);
-    }
-    let newest = null;
-    const weekly = [];
-    for (const st of xfiles) st.limits.forEach((l, i, a) => {
-      const near = (j) => j >= 0 && j < a.length && Math.abs(a[j].ts - l.ts) <= CODEX_BURST_MS;
-      l.copy = near(i - 1) || near(i + 1);
-    });
-    for (const st of xfiles) for (const l of st.limits) {
-      if (firstFile.get(l.fp)[1] !== st.file || l.copy || codexOwnLimit(l.rl)) continue;
-      if (!newest || l.ts > newest.ts) newest = l;
-      const w = [l.rl.primary, l.rl.secondary].find((x) => x && typeof x === 'object' && x.window_minutes === CODEX_WEEK_MIN && typeof x.used_percent === 'number' && typeof x.resets_at === 'number');
-      if (w) weekly.push([l.ts, w.used_percent, w.resets_at * 1000]);
-    }
-    weekly.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-    for (const [ts, pct, resets] of weekly) {
-      let win = codexWindows.find((x) => Math.abs(x.resets - resets) <= CODEX_JITTER_MS);
-      if (!win) { win = { resets, points: [] }; codexWindows.push(win); }
-      win.points.push([ts, pct]);
-    }
-    for (const win of codexWindows) Object.assign(win, codexTrail(win.points, now));
-    if (newest) {
-      const w = (p) => (p && typeof p === 'object' ? {
-        pct: typeof p.used_percent === 'number' ? p.used_percent : null,
-        windowMinutes: typeof p.window_minutes === 'number' ? p.window_minutes : null,
-        resets: typeof p.resets_at === 'number' ? p.resets_at * 1000 : null,
-      } : null);
-      codexLimits = { at: newest.ts, plan: newest.rl.plan_type ?? null, primary: w(newest.rl.primary), secondary: w(newest.rl.secondary) };
-      const wk = [codexLimits.primary, codexLimits.secondary].find((x) => x && x.windowMinutes === CODEX_WEEK_MIN && x.resets !== null && x.pct !== null);
-      const win = wk ? codexWindows.find((x) => Math.abs(x.resets - wk.resets) <= CODEX_JITTER_MS) : null;
-      if (wk && win) {
-        codexLimits.week = { pct: win.pct, resets: wk.resets, trail: win.trail, restarts: win.restarts, samples: win.samples };
-        win.current = true;
-      }
-      codexLimits.weeks = [];
-    }
+  const filesByProfile = new Map([[null, []]]);
+  for (const st of xfiles) {
+    const id = st.src.profile ?? null;
+    if (!filesByProfile.has(id)) filesByProfile.set(id, []);
+    filesByProfile.get(id).push(st);
   }
+  const { codexLimits, codexWindows } = codexReadings(filesByProfile.get(null), now);
+  filesByProfile.delete(null);
+  const xprofiles = Object.fromEntries([...filesByProfile].map(([id, files]) => [id, codexReadings(files, now)]));
 
   // --- Copilot's limit: the premium_interactions readings of its user cache and session files, by
   // the month they reset at, each month's trail as Codex's week's (codexTrail). The newest says the
@@ -1807,7 +1829,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
   const recentOut = [...recent.values()].filter((x) => live.has(liveKey(x)))
     .map((x) => ({ ...x, cost15: round6(x.cost15), cost60: round6(x.cost60) }))
     .sort((a, b) => b.tok60 - a.tok60 || b.n60 - a.n60 || (a.project < b.project ? -1 : a.project > b.project ? 1 : a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
-  return { rows: outRows, sessions: outSess, codexLimits, codexWindows, copilotLimits, copilotWindows, today, hourlyFrom, top, punch: punchOut, punchDays, recent: recentOut, mapProject, unmapped, evals: ev ? ev.took : null, seen };
+  return { rows: outRows, sessions: outSess, codexLimits, codexWindows, xprofiles, copilotLimits, copilotWindows, today, hourlyFrom, top, punch: punchOut, punchDays, recent: recentOut, mapProject, unmapped, evals: ev ? ev.took : null, seen };
 }
 
 // A session's models: what one reply (or a model's cost-only entry) adds to its model's
@@ -1895,38 +1917,7 @@ function seenMap(v) {
 
 const pairs = (a) => (Array.isArray(a) ? a.filter((x) => Array.isArray(x) && Number.isFinite(x[0]) && Number.isFinite(x[1])).map((x) => [x[0], x[1]]) : []);
 
-// What to believe of the statusline's file, in one weekly window. Every Claude Code session writes
-// the file with the reading of its own last reply, so an idle session puts an older, lower one
-// back (57% after 59% was seen). A reset of the limit lowers the reading too, inside the same
-// window: the reset time stays.
-//
-// A statusline that keeps each session's last reading (`week.seen`, obs.judged) tells the two
-// apart itself: its `peak` only rises, but at a reset, which it sees as a session's own reading
-// moving well under the peak (an idle session's reading doesn't move). Then the peak is the
-// reading, and a peak CHECK_POINTS or more under the believed reading is a restart at
-// once, at the first of the statusline's samples after it (they start again at its reset).
-// `sevenDay`, whoever wrote last, is left out: idle sessions all write theirs when a resize
-// redraws every statusline.
-//
-// Without `seen` the file can't tell them apart, so a reading that would undo what is believed is
-// held (`pend`) until a second write of the file, CONFIRM_MS later at least, says it too,
-// with no reading in between that denies it:
-//   - a drop of CHECK_POINTS or more under the believed reading: a reset, once confirmed,
-//     kept as a restart [the time of the first lower reading, the reading before it];
-//   - after a restart, a rise of as many that goes no higher than the week had been before it: a
-//     session with no reply since the reset puts its old reading back (the statusline's peak too,
-//     when that session is one it hasn't seen yet); believed once confirmed. Judged, there is no
-//     waiting: against the `seen` of the last look (prev.seen), only sessions that were in it
-//     and whose reading moved since are believed (a session puts a peak back by being new to
-//     the statusline), so the reading rises to the highest of theirs, or stays; without one,
-//     it stays, and this look's `seen` is kept for the next.
-// Anything else is the old rule: inside a window the reading only rises, and the statusline's own
-// peak and samples count; after a restart, without `seen`, its peak only above what the week had
-// before it (a stale reading is never higher), and its samples taken after the restart or above.
-//
-// prev: { trail: [[ms, pct]], restarts: [[ms, pct]], pend: { dir, at, pct, last } | null, seen },
-// or null for no state (the highest of the window). obs: { at, pct, peak, samples, judged, seen },
-// from the file. → { trail, restarts, pend, pct, samples, seen }, new: prev is left as it was.
+// Idle sessions can overwrite a fresh reading. See Claude weekly resets in the collector reference.
 function claudeStep(prev, obs) {
   const trail = prev ? prev.trail.map((x) => [x[0], x[1]]) : [];
   const restarts = prev ? prev.restarts.map((x) => [x[0], x[1]]) : [];
@@ -2112,6 +2103,26 @@ function mergeDays(h, rows, sess) {
   return [hr, hs, changed];
 }
 
+function mergeCodexWeeks(xweeks, windows, codex, now) {
+  let changed = false;
+  let xkey = null, xnow = null;
+  for (const win of windows || []) {
+    const k = Object.keys(xweeks).find((x) => Math.abs(Number(x) - win.resets) <= CODEX_JITTER_MS) ?? String(win.resets);
+    const old = pairs(xweeks[k]);
+    const merged = win.current ? codexTrail([...old, ...win.points], now)
+      : codexTrail([...old, ...win.trail]);
+    if (JSON.stringify(merged.trail) !== JSON.stringify(xweeks[k])) { xweeks[k] = merged.trail; changed = true; }
+    if (win.current) { xkey = k; xnow = merged; }
+  }
+  const xkeys = Object.keys(xweeks).sort((a, b) => Number(a) - Number(b));
+  while (xkeys.length > TRAIL_WEEKS) { delete xweeks[xkeys.shift()]; changed = true; }
+  if (codex) {
+    if (codex.week && xnow) Object.assign(codex.week, xnow);
+    codex.weeks = earlierCodexWeeks(xweeks, xkey);
+  }
+  return { changed, xkey };
+}
+
 // Merges settled days into history and returns rows and sessions to show.
 function history(stateDir, res, limits, codex, now, copilot = null, others = {}) {
   const settled = dayShift(res.today, -SETTLED_DAYS);
@@ -2153,23 +2164,23 @@ function history(stateDir, res, limits, codex, now, copilot = null, others = {})
     const lfile = path.join(stateDir, 'limits.json');
     const l = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {} }));
     const xweeks = l.codexWeeks && typeof l.codexWeeks === 'object' ? l.codexWeeks : {};
-    let lchanged = false;
     // Codex: every window the transcripts still hold joins the one kept under a reset close to
     // its own; the trail, its restarts and the reading are worked out again from both.
-    let xkey = null, xnow = null;
-    for (const win of res.codexWindows || []) {
-      const k = Object.keys(xweeks).find((x) => Math.abs(Number(x) - win.resets) <= CODEX_JITTER_MS) ?? String(win.resets);
-      const old = pairs(xweeks[k]);
-      const merged = win.current ? codexTrail([...old, ...win.points], now)
-        : codexTrail([...old, ...win.trail]);
-      if (JSON.stringify(merged.trail) !== JSON.stringify(xweeks[k])) { xweeks[k] = merged.trail; lchanged = true; }
-      if (win.current) { xkey = k; xnow = merged; }
-    }
-    const xkeys = Object.keys(xweeks).sort((a, b) => Number(a) - Number(b));
-    while (xkeys.length > TRAIL_WEEKS) { delete xweeks[xkeys.shift()]; lchanged = true; }
-    if (codex) {
-      if (codex.week && xnow) Object.assign(codex.week, xnow);
-      codex.weeks = earlierCodexWeeks(xweeks, xkey);
+    const main = mergeCodexWeeks(xweeks, res.codexWindows, codex, now);
+    let lchanged = main.changed;
+    if (Object.keys(res.xprofiles).length) {
+      const file = path.join(stateDir, 'limits-codex-profiles.json');
+      const saved = readState(file, () => ({ v: STATE_V, profiles: {} }), (v) => isObj(v.profiles));
+      const profiles = new Map(Object.entries(saved.profiles));
+      let dirty = false;
+      for (const [id, extra] of Object.entries(res.xprofiles)) {
+        const weeks = isObj(profiles.get(id)) ? profiles.get(id) : {};
+        if (mergeCodexWeeks(weeks, extra.codexWindows, extra.codexLimits, now).changed) {
+          profiles.set(id, weeks);
+          dirty = true;
+        }
+      }
+      if (dirty) writeAtomic(file, { v: STATE_V, profiles: Object.fromEntries(profiles) });
     }
     let key = null;
     if (limits) {
@@ -2178,7 +2189,7 @@ function history(stateDir, res, limits, codex, now, copilot = null, others = {})
       if (r.changed) lchanged = true;
     }
     l.codexWeeks = xweeks;
-    if (lchanged || ((key !== null || xkey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
+    if (lchanged || ((key !== null || main.xkey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
     profileWeeks(stateDir, others);
 
     // Copilot: each month's trail, by its reset, in copilot.json.
@@ -2252,7 +2263,8 @@ async function main(argv) {
       }
     }
     const copilot = on('copilot') ? copilotReading(readCopilotCache(copilotCacheFile(home, !opt.home)), now, stateDir) : null;
-    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { ...shownLimits(limits, others), copilot } }, null, opt.pretty ? 1 : 0) + '\n');
+    const ids = on('codex') ? codexProfiles(home).filter((p) => p.id && p.roots.some((r) => path.basename(r) === 'sessions')).map((p) => p.id) : [];
+    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { ...shownLimits(limits, others), copilot, ...(ids.length ? { codexIds: ids } : {}) } }, null, opt.pretty ? 1 : 0) + '\n');
     return;
   }
 
@@ -2298,7 +2310,6 @@ async function main(argv) {
   const limits = on('claude') ? claudeLimits(path.join(home, '.claude')) : null;
   const others = readProfiles();
   const codex = res.codexLimits;
-  if (codex) codex.weeks = earlierCodexWeeks(Object.fromEntries(res.codexWindows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), codex.week ? String(res.codexWindows.find((w) => w.current).resets) : null);
   // Copilot on with no reading at all: an empty one, so history() still gives its earlier months;
   // left out again when there are none.
   let copilot = res.copilotLimits ?? (on('copilot') && stateDir ? { at: null, entitlement: null, unlimited: false, month: null, months: [] } : null);
@@ -2321,6 +2332,7 @@ async function main(argv) {
   rows = rows.filter(shown);
   sessions = sessions.filter(shown);
   const claudeOut = shownLimits(limits, others);
+  const namedCodex = Object.fromEntries(Object.entries(res.xprofiles).filter(([, v]) => v.codexLimits).map(([id, v]) => [id, v.codexLimits]));
   // Codex's estimates, from history's rows too, never kept there.
   rows = rows.map((r) => {
     if (r.agent !== 'codex') return r;
@@ -2366,7 +2378,7 @@ async function main(argv) {
       ...(dk ? { docker: dk.status, dockerMs: dk.ms } : {}),
       ...(res.evals ? { evals: res.evals } : {}),
     },
-    limits: { ...claudeOut, codex, ...(copilot ? { copilot } : {}) },
+    limits: { ...claudeOut, codex, ...(Object.keys(namedCodex).length ? { codexProfiles: namedCodex } : {}), ...(copilot ? { copilot } : {}) },
     rows,
     sessions,
     older,

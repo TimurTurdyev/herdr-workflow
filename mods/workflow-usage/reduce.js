@@ -175,7 +175,7 @@ export function prepare(docs, now, rules = {}, prices = {}) {
   const docker = {};
   let claude = null, codex = null, copilot = null, older = null, firstClaude = null, firstDay = null, tz = null, blocked = false;
   // The other Claude profiles' limits, the freshest of each, and the profiles with rows.
-  const claudeProfiles = {}, profiles = new Set();
+  const claudeProfiles = {}, codexProfiles = Object.create(null), profiles = new Set();
   // Each profile's first day of transcripts ("" the default one's): its stats-cache counts end there.
   const firstOf = {};
   // Every model each agent ran, with its tokens and what the collectors judged it (any machine
@@ -208,6 +208,9 @@ export function prepare(docs, now, rules = {}, prices = {}) {
     if (lc && (!claude || lc.at > claude.at)) claude = lc;
     if (lx && (!codex || lx.at > codex.at)) codex = lx;
     if (lp && (!copilot || lp.at > copilot.at)) copilot = lp;
+    for (const [id, l] of Object.entries(doc.limits?.codexProfiles ?? {})) {
+      if (l && (!codexProfiles[id] || l.at > codexProfiles[id].at)) codexProfiles[id] = l;
+    }
     const lps = doc.limits?.claudeProfiles;
     if (lps && typeof lps === "object") for (const [id, l] of Object.entries(lps)) if (l && (!claudeProfiles[id] || l.at > claudeProfiles[id].at)) claudeProfiles[id] = l;
     for (const r of doc.rows) {
@@ -231,7 +234,7 @@ export function prepare(docs, now, rules = {}, prices = {}) {
       // price for it, an estimate, or none.
       const priced = oth ? oth.price !== null : typeof r.cost === "number";
       const cost = !priced ? 0 : oth ? priceOf(oth.price, tok) : r.cost;
-      if (r.profile) profiles.add(r.profile);
+      if (r.profile && r.agent === "claude") profiles.add(r.profile);
       rows.push({
         t: r.h === null || r.h === undefined ? null : hour(r.d, r.h), day: dm, a: oth ? "other" : r.agent, from: r.agent, m: machine,
         // A Claude profile other than the default: its own limit (weekView), its own line in Models.
@@ -334,6 +337,7 @@ export function prepare(docs, now, rules = {}, prices = {}) {
   // blocked: OrbStack's volumes did not answer on some machine (collector v1).
   return {
     now, rows, sessions, projects: Object.fromEntries(projects), claude, codex, ...(copilot ? { copilot } : {}), older, firstClaude, firstDay, tz, blocked,
+    ...(Object.keys(codexProfiles).length ? { codexProfiles } : {}),
     ...(Object.keys(claudeProfiles).length ? { claudeProfiles } : {}), ...(profiles.size ? { profiles: [...profiles].sort(), firstOf } : {}),
     top, docker, hasRecent: docs.some(({ doc }) => Array.isArray(doc?.recent)),
     models: [...models.values()].sort((a, b) => (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : b.T - a.T || (a.model < b.model ? -1 : 1))),
@@ -346,7 +350,7 @@ export function prepare(docs, now, rules = {}, prices = {}) {
 // n60, last }, and Copilot's premium requests of the last hour (pr60). A Claude profile's own: `pf`.
 function addRecent(map, p, x) {
   const agent = x.agent === "codex" || x.agent === "other" || x.agent === "copilot" || x.agent === "grok" ? x.agent : "claude";
-  const pf = agent === "claude" ? x.pf ?? x.profile ?? null : null;
+  const pf = agent === "claude" || agent === "codex" ? x.pf ?? x.profile ?? null : null;
   const k = `${agent}\n${pf ?? ""}\n${p}`;
   const o = map.get(k) ?? { p, agent, ...(pf ? { pf } : {}), tok60: 0, cost60: 0, est: false, n15: 0, n60: 0, last: 0 };
   const cost = x.cost60 ?? 0;
@@ -358,7 +362,7 @@ function addRecent(map, p, x) {
 }
 
 // A limit's id: its agent's, or a Claude profile's "claude:<id>".
-export const limitId = (agent, pf) => (agent === "claude" && pf ? `claude:${pf}` : agent);
+export const limitId = (agent, pf) => ((agent === "claude" || agent === "codex") && pf ? `${agent}:${pf}` : agent);
 
 // Each agent's Burning now: its first `most` projects of the last hour (by tokens), and what is
 // left as a count and tokens. → { claude: { rows, more, moreTok }, codex: { ... } }, one for each
@@ -389,7 +393,7 @@ function weigher(rows) {
 function windowRows(data, agent, start, upto, daily = false, profile = null) {
   const out = [];
   for (const r of data.rows) {
-    if (r.a !== agent || (agent === "claude" && (r.pf ?? null) !== profile)) continue;
+    if (r.a !== agent || ((agent === "claude" || agent === "codex") && (r.pf ?? null) !== profile)) continue;
     if (r.t !== null) { if (r.t + HOUR_MS > start && r.t < upto) out.push(r); }
     else if (daily && r.day + DAY_MS > start && r.day < upto) out.push({ ...r, t: Math.max(start, r.day + DAY_MS / 2) });
   }
@@ -410,7 +414,7 @@ function rank(rows, w) {
 // Claude profile's (`profile`): its own reading and rows, and `profile`.
 export function weekView(data, now, agent = "claude", profile = null) {
   const month = agent === "copilot";
-  const lim = month ? data.copilot : agent === "codex" ? data.codex : agent === "grok" ? data.grok : profile ? data.claudeProfiles?.[profile] : data.claude;
+  const lim = month ? data.copilot : agent === "codex" ? (profile ? data.codexProfiles?.[profile] : data.codex) : agent === "grok" ? data.grok : profile ? data.claudeProfiles?.[profile] : data.claude;
   const own = profile ? { profile } : {};
   const week = month ? lim?.month : lim?.week;
   const SLOT = month ? DAY_MS : HOUR_MS;
@@ -730,18 +734,19 @@ export function rangeView(data, id, filter, now, claims) {
     g.models.set(k, m);
   }
   // Claude's profiles, when there are others than the default: each one's share of the range.
-  let cprofiles = null;
-  if (data.profiles) {
+  const profileTotals = (agent) => {
     const pm = new Map();
     for (const r of mine) {
-      if (r.a !== "claude") continue;
+      if (r.a !== agent) continue;
       const id = r.pf ?? null, x = pm.get(id) ?? { id, T: 0, cost: 0, est: 0 };
       x.T += r.T; x.cost += r.cost; x.est += r.est;
       pm.set(id, x);
     }
-    cprofiles = [...pm.values()].filter((x) => x.T > 0 || x.cost > 0).sort((a, b) => b.T - a.T)
+    return [...pm.values()].filter((x) => x.T > 0 || x.cost > 0).sort((a, b) => b.T - a.T)
       .map((x) => ({ id: x.id, T: x.T, cost: round2(x.cost), est: round2(x.est), share: T > 0 ? x.T / T : 0 }));
-  }
+  };
+  const cprofiles = data.profiles ? profileTotals("claude") : null;
+  const xprofiles = data.codexProfiles || mine.some((r) => r.a === "codex" && r.pf) ? profileTotals("codex") : null;
   const list = (g) => [...g.models.values()].filter((m) => m.T > 0 || g === groups.grok).sort((a, b) => b.T - a.T)
     .map((m) => ({ id: m.id, name: g === groups.other ? m.id : modelName(m.id), T: m.T, ...(g === groups.grok ? { partialTokens: !!m.partialTokens } : {}), cost: g === groups.grok ? m.cost : round2(m.cost), est: round2(m.est), priced: g === groups.grok ? m.cost !== null : m.priced, share: T > 0 ? m.T / T : 0, from: m.from, ...(m.pr !== undefined ? { pr: round2(m.pr) } : {}) }));
   const total = (g) => ({ T: g.T, ...(g === groups.grok ? { partialTokens: !!g.partialTokens } : {}), cost: g === groups.grok ? g.cost : round2(g.cost), est: round2(g.est), ...(g.pr !== undefined ? { pr: round2(g.pr) } : {}) });
@@ -766,7 +771,7 @@ export function rangeView(data, id, filter, now, claims) {
   return {
     id, filter, segKeys, T, cost: round2(cost), est: round2(est), n, tokens, sessions: sess, unit, bars, most, prev, projects, sparks, biggest,
     machines, claude: list(groups.claude), codex: list(groups.codex), cgroup: total(groups.claude), xgroup: total(groups.codex),
-    ...(cprofiles ? { cprofiles } : {}),
+    ...(cprofiles ? { cprofiles } : {}), ...(xprofiles ? { xprofiles } : {}),
     ...(groups.grok.models.size ? { grok: list(groups.grok), ggroup: total(groups.grok) } : {}),
     other: list(groups.other), ogroup: total(groups.other),
     ...(groups.copilot.models.size ? { copilot: list(groups.copilot), pgroup: total(groups.copilot) } : {}),
