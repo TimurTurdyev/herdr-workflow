@@ -1,7 +1,7 @@
 {
   "name": "herdr-workflow",
   "title": "Полная раскладка",
-  "commit": "cf955e2a53a96d690c46395ec0658485fc5edb25",
+  "commit": "40fd9643cc4011d7071510ee04b0dd7ca5e21c1a",
   "license": "Apache-2.0",
   "entry": "Сначала проверьте совпадения в профиле. Перенесите только новые папки из mods/ и файл layouts/herdr-workflow.json, если его еще нет. Выберите herdr-workflow (layout.switch).",
   "mods": [
@@ -33,6 +33,11 @@
         "workflow-editor",
         "workflow-diff"
       ]
+    },
+    {
+      "name": "workflow-close",
+      "source": "close-confirm",
+      "needs": []
     },
     {
       "name": "workflow-context",
@@ -90,6 +95,7 @@
       "name": "workflow-pane",
       "source": "pane-names",
       "needs": [
+        "workflow-close",
         "workflow-context"
       ]
     },
@@ -106,6 +112,7 @@
       "source": "sheet-tabs-git",
       "needs": [
         "workflow-git",
+        "workflow-close",
         "workflow-editor",
         "workflow-diff",
         "workflow-new",
@@ -168,7 +175,13 @@
   "keysExample": {
     "layout:herdr-workflow": {
       "cmd-/": "mod.open:workflow-keys",
-      "cmd-alt-t": "mod.open:workflow-telegram-chats"
+      "cmd-alt-t": "mod.open:workflow-telegram-chats",
+      "cmd-w": "workflow-tabs.close-tab",
+      "cmd-shift-w": "workflow-tabs.close-pane"
+    },
+    "mod:workflow-close": {
+      "cmd-w": "workflow-close.tab",
+      "cmd-shift-w": "workflow-close.pane"
     }
   },
   "programs": [

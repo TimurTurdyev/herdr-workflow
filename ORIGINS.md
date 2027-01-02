@@ -10,6 +10,7 @@
 | `back-and-forward` | `workflow-navigation` |  |
 | `chain-accounts` | `workflow-agents` |  |
 | `changes-repos` | `workflow-git` | Herdr, changes 0.1.20 |
+| `close-confirm` | `workflow-close` |  |
 | `context-bar` | `workflow-context` |  |
 | `file-editor` | `workflow-editor` |  |
 | `files-repos` | `workflow-files` | Herdr, files 0.1.20 |
@@ -88,6 +89,8 @@
 - `mods/workflow-git/stash.js`
 - `mods/workflow-git/tabs.js`
 - `mods/workflow-git/viewer.js`
+- `mods/workflow-close/i18n.js`
+- `mods/workflow-close/main.js`
 - `mods/workflow-context/main.js`
 - `mods/workflow-context/status_sample.py`
 - `mods/workflow-editor/editor-tab.js`

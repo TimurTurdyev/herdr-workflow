@@ -1,4 +1,4 @@
-# Layout and individual components v0.4.0
+# Layout and individual components v0.5.0
 
 For the combined archive with both helpers, use [Full Setup](FULL-SETUP.md).
 
@@ -6,7 +6,7 @@ A macOS workspace for Herdr with project search, editor and diff tabs, Git chang
 
 ## Choose a download
 
-- **herdr-workflow.zip** contains the complete layout with 21 mods.
+- **herdr-workflow.zip** contains the complete layout with 22 mods.
 - **usage** and **agents** share three mods and open different views. Choose either one.
 - **git**, **editor**, **search** and **context** include their UI dependencies. See the package README for required blocks in your layout.
 - **telegram** is an interface for a separate workflow-chat installation. The CLI and account data are excluded.

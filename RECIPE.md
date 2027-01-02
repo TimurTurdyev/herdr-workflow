@@ -46,7 +46,7 @@ A different mod ID requires changing its paths, commands, references and shared 
 
 ## Done when
 
-1. Load each mod in an isolated profile. Verify the layout can find its 21 mods and every panel uses the expected stack ID.
+1. Load each mod in an isolated profile. Verify the layout can find its 22 mods and every panel uses the expected stack ID.
 2. In a throwaway project search for a word in a tracked file. Open the match, switch spaces and return to the same draft.
 3. Edit a line, check the diff in Changes and open the Git tab. Leave the working tree unchanged when closing a review without saving.
 4. With test agents, verify all four status markers and focus changes. Toggle name hiding and inspect the sidebar and pane headers.

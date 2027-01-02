@@ -16,7 +16,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home, layout, shared, spaces, settings, checking } from "herdr";
+import { panes, props, run, theme, home, layout, shared, spaces, settings, checking, openOverlay } from "herdr";
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
 import * as alias from "./alias.js";
 import { PaneReading, paneTarget, visible } from "./context.js";
@@ -37,6 +37,20 @@ function paneFrame(node) {
     if (frame) return frame;
   }
   return null;
+}
+
+function askPane(id) {
+  const p = panes().find((item) => item.pane === id);
+  if (!p?.program?.agent) {
+    run("pane.close", { pane: id });
+    return;
+  }
+  const raw = p.program?.name || "agent";
+  const name = shared("names.hidden") === true ? alias.label(raw, p.program?.name) : raw;
+  openOverlay({
+    mod: "workflow-close", kind: "dialog", width: 380, height: 160,
+    props: { what: "pane", id, name },
+  });
 }
 
 function icon(p, size, color) {
@@ -124,7 +138,8 @@ export default class Pane extends View {
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click((_e, cx) => {
         cx.stop_propagation();
-        run(command, args);
+        if (command === "pane.close") askPane(args.pane);
+        else run(command, args);
       })
       .child(svg(`mods/workflow-pane/${icon}.svg`).size(14));
   }

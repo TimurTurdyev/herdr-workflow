@@ -4,7 +4,7 @@ import { formatShortcut } from "./shortcut.js";
 
 // Our layout: while it shows, its keys win over the global ones.
 const LAYOUT = "layout:herdr-workflow";
-const MODS = new Set(["workflow-usage", "workflow-navigation", "workflow-git", "workflow-editor", "workflow-files", "workflow-diff", "workflow-goto",
+const MODS = new Set(["workflow-usage", "workflow-navigation", "workflow-git", "workflow-close", "workflow-editor", "workflow-files", "workflow-diff", "workflow-goto",
   "workflow-privacy", "workflow-keys", "workflow-pane", "workflow-search", "workflow-tabs", "workflow-sidebar", "workflow-toast"]);
 
 // A group takes the actions it labels, then any other action of ours its pattern matches; the order of labels is the order shown.
@@ -83,6 +83,10 @@ const OURS = [
     "workflow-navigation.back": "Go back",
     "workflow-navigation.forward": "Go forward",
     "workflow-privacy.toggle": "Hide or show names",
+    "workflow-tabs.close-tab": "Close the tab",
+    "workflow-tabs.close-pane": "Close the pane",
+    "workflow-close.tab": "Confirm closing the tab",
+    "workflow-close.pane": "Confirm closing the pane",
     "mod.open:workflow-usage": "Agent usage",
     "mod.open:workflow-keys": "Keybinds (this list)",
   }],

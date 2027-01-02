@@ -46,6 +46,54 @@ function agents() {
 
 const shortRole = { coordinator: "coord", executor: "exec", reviewer: "review" };
 
+function agentPanes(tabId) {
+  return panes().filter((p) => p.tab === tabId && p.program?.agent);
+}
+
+function agentName(p) {
+  const raw = p.program?.name || "agent";
+  return shared("names.hidden") === true ? alias.label(raw, p.program?.name) : raw;
+}
+
+function agentListName(list) {
+  const names = list.map(agentName);
+  const clash = names.some((n, i) => names.indexOf(n) !== i);
+  if (!clash) return names.join(", ");
+  return list.map((p) => {
+    const id = String(p.terminal || "").split("/").pop();
+    const name = agentName(p);
+    return id ? `${name} ${id}` : name;
+  }).join(", ");
+}
+
+// No agent: close at once, and Herdr still asks when the tab is the space's last one.
+// An agent: one dialog, which then closes with confirmed so that question does not open too.
+function askCloseTab(id) {
+  const list = agentPanes(id);
+  if (!list.length) {
+    run("tab.close", { id });
+    return;
+  }
+  const space = spaces().find((s) => s.tabs?.some((t) => t.id === id));
+  const last = (space?.tabs?.length ?? 0) === 1;
+  openOverlay({
+    mod: "workflow-close", kind: "dialog", width: 380, height: last ? 188 : 160,
+    props: { what: "tab", id, name: agentListName(list), last },
+  });
+}
+
+function askClosePane(id) {
+  const p = panes().find((item) => item.pane === id);
+  if (!p?.program?.agent) {
+    run("pane.close", { pane: id });
+    return;
+  }
+  openOverlay({
+    mod: "workflow-close", kind: "dialog", width: 380, height: 160,
+    props: { what: "pane", id, name: agentName(p) },
+  });
+}
+
 function identity(id, lead, name, roles, hidden, t, squeeze = false) {
   const at = lead?.program?.agent && lead.terminal;
   if (!at) return {};
@@ -120,12 +168,24 @@ export default class Tabs extends View {
     // A tab of workflow-git that closed hands its space back to the tab it was opened from.
     cx.timer.every(150, () => followTabs());
     cx.timer.every(1000, (cx) => this.readSync(cx));
-    // keys.json: toggle-editor (Cmd+Shift+E) and toggle-git, here because this copy is always shown.
+    // keys.json: toggle-editor, toggle-git, close-tab and close-pane. This copy is always shown,
+    // so the key can look for an agent and close at once when there is none.
     if (!checking()) cx.spawn(async () => {
       for (;;) {
         const command = await nextCommand(), space = spaces().find((s) => s.active);
         if (command === "toggle-editor" && space) editorClick(space.id, gitPlace());
         if (command === "toggle-git" && space) gitClick(space.id, gitPlace());
+        if (command === "close-tab") {
+          const tab = focused()?.tab;
+          if (tab) askCloseTab(tab);
+          else run("tab.close");
+        }
+        if (command === "close-pane") {
+          const { pane, tab } = focused() ?? {};
+          if (pane) askClosePane(pane);
+          // Without a pane, Herdr targets the pane under the window.
+          else if (tab && !agentPanes(tab).length) run("pane.close");
+        }
       }
     });
     if (!checking()) settle(cx);
@@ -406,7 +466,7 @@ export default class Tabs extends View {
         .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         .when(c.active && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
-          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); askCloseTab(c.id); }).child(svg("mods/pane/close.svg").size(12))));
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_start().flex_none()
         .when(c.active && !compact, el => el.px(9))
         // A rename or status dot on this or an earlier tab can push the active one out.

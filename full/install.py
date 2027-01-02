@@ -48,7 +48,7 @@ def verified():
         require(digest(data) == checksum, f"Checksum mismatch for {name}")
         inventory[name] = data
     mods = {m["name"] for m in json.loads(inventory["manifest.json"])["mods"]}
-    require(len(mods) == 21 and mods == {n.split("/")[1] for n in inventory if n.startswith("mods/")}
+    require(len(mods) == 22 and mods == {n.split("/")[1] for n in inventory if n.startswith("mods/")}
             and all(f"mods/{m}/mod.json" in inventory for m in mods), "Incomplete mod inventory")
     for item in ["layouts/herdr-workflow.json", "full/skills/chain/scripts/chain",
                  "full/telegram-reader/chat.py", "full/telegram-reader/owner_reply.swift",

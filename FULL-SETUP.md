@@ -1,6 +1,6 @@
-# Herdr Workflow v0.4.0 | Full Setup
+# Herdr Workflow v0.5.0 | Full Setup
 
-Use this archive for a new local Herdr profile on macOS. It includes the layout, 21 mods, Chain, the Telegram reader, the `chain` and `telegram-project` skills, and the status adapter. [Individual components](INSTALL.md) are available for existing layouts.
+Use this archive for a new local Herdr profile on macOS. It includes the layout, 22 mods, Chain, the Telegram reader, the `chain` and `telegram-project` skills, and the status adapter. [Individual components](INSTALL.md) are available for existing layouts.
 
 ## Install
 
@@ -21,16 +21,16 @@ For a preview replace `--install` with `--check`. The check lists missing tools 
 
 The installer targets the default profile under `~/.config/herdr-app`. It verifies the archive inventory, preserves identical files and refuses conflicts. Resolve conflicts yourself before retrying. An interrupted install can leave files already written and private staging files under `~/.local/share/herdr-workflow`. Run the same command again with the same archive. Keep the Python used by uv installed.
 
-## Upgrade from v0.3.0
+## Upgrade from v0.4.0
 
-1. Quit Herdr and finish any running Chain tasks. If you use the Telegram service, run `workflow-chat stop` in your private Terminal. Keep the v0.3.0 archive and make a private backup outside the install directories.
-2. Unpack v0.4.0 in a new folder. Run `sh setup.sh --check` with the same project and options used for the previous install. The installer reports the first conflicting path. Before moving a file, compare it with its v0.3.0 original. Save a separate copy of any local edits.
+1. Quit Herdr and finish any running Chain tasks. If you use the Telegram service, run `workflow-chat stop` in your private Terminal. Keep the v0.4.0 archive and make a private backup outside the install directories.
+2. Unpack v0.5.0 in a new folder. Run `sh setup.sh --check` with the same project and options used for the previous install. The installer reports the first conflicting path. Before moving a file, compare it with its v0.4.0 original. Save a separate copy of any local edits.
 3. Move each conflicting release file to your backup, preserving its relative path. Repeat the check until it passes. Changed files can be in `~/.config/herdr-app/mods`, `~/.agents/skills/chain/scripts` and `~/.local/share/herdr-workflow/telegram-reader`. Keep your Herdr settings, editor settings, Chain configuration, Python runtime, project folders, `~/.workflow-chat`, LaunchAgent and Keychain entries in place. If you see a conflict in your own configuration, resolve it before continuing.
 4. Run the same command with `--install`. Repeat the check. Review local code edits against the new files before applying them. If you stopped the service, run `workflow-chat start`. Existing chat bindings and project archives carry over. If Telegram asks for a fresh login, use `workflow-chat reauth` in your private Terminal and sign in to the same account.
 
 ## First task
 
-1. Open Herdr and select **herdr-workflow** with `layout.switch`. Keep your current shortcuts. The Git link handler can affect file links in other layouts.
+1. Open Herdr and select **herdr-workflow** with `layout.switch`. For optional close confirmation shortcuts, see [Closing tabs and panes](README.md#closing-tabs-and-panes). The Git link handler can affect file links in other layouts.
 2. Open a terminal in your project folder. Use **+ → Accounts** to review the available programs, project scope and allowed accounts. Chain reads Herdr's built-in programs and `~/.config/herdr-app/programs.json`. A detected profile folder alone does not register a command. Configure any additional provider launchers there. Approve project access in each trusted CLI yourself.
 3. Choose a coordinator. Ask it to use the **chain** skill to write a brief, preview the selected executor and wait for approval before launching. Use **Usage → Executors** to see assignments and outcomes. History starts empty. A missing measurement appears as a dash. Quota changes include other work on that profile.
 

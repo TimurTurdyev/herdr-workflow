@@ -2,7 +2,7 @@
 
 A [Herdr](https://herdr.dev/) layout for macOS. Take a bug report from Telegram, split the work between coding agents and check the patch in Git Log.
 
-[Full Setup](FULL-SETUP.md) · [Layout and components v0.4.0](https://github.com/TimurTurdyev/herdr-workflow/releases/tag/v0.4.0) · [Install](INSTALL.md) · [Recipe for agents](RECIPE.md) · [Licenses](ORIGINS.md) · [По-русски](#о-раскладке)
+[Full Setup](FULL-SETUP.md) · [Layout and components v0.5.0](https://github.com/TimurTurdyev/herdr-workflow/releases/tag/v0.5.0) · [Install](INSTALL.md) · [Recipe for agents](RECIPE.md) · [Licenses](ORIGINS.md) · [По-русски](#о-раскладке)
 
 ![A coordinator follows two fixes and a code review in the same window](preview.png)
 
@@ -29,6 +29,23 @@ Find the report by author, date or a few words. Tick the report and the expected
 In **Git → Log**, pick the API repository. Follow the merge or search by branch, commit message or hash prefix. Click the commit, then a file on the right. The diff opens above the graph so you can see exactly where the retry logic landed.
 
 ![Local and remote branches, the checkout merge and a diff for checkout.ts](screenshots/git.png)
+
+## Closing tabs and panes
+
+Click the x on a tab or pane with an agent to confirm before closing it. This works as soon as you select the layout. Tabs without an agent close immediately unless you close the last tab. Herdr then asks before closing the space. The right-click Close command and closing a space skip this dialog. Setup leaves `keys.json` alone. To enable the prompt for Cmd+W and Cmd+Shift+W, merge both sections below into your existing bindings.
+
+```json
+{
+  "layout:herdr-workflow": {
+    "cmd-w": "workflow-tabs.close-tab",
+    "cmd-shift-w": "workflow-tabs.close-pane"
+  },
+  "mod:workflow-close": {
+    "cmd-w": "workflow-close.tab",
+    "cmd-shift-w": "workflow-close.pane"
+  }
+}
+```
 
 ## Pick a package
 
@@ -68,6 +85,7 @@ Original Workflow code is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOT
 - `workflow-navigation`
 - `workflow-agents`: нужны workflow-usage, workflow-preferences
 - `workflow-git`: нужны workflow-editor, workflow-diff
+- `workflow-close`
 - `workflow-context`: нужны workflow-pane
 - `workflow-editor`
 - `workflow-files`: нужны workflow-git, workflow-editor, workflow-diff, workflow-preferences
@@ -76,9 +94,9 @@ Original Workflow code is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOT
 - `workflow-privacy`
 - `workflow-keys`
 - `workflow-new`
-- `workflow-pane`: нужны workflow-context
+- `workflow-pane`: нужны workflow-close, workflow-context
 - `workflow-search`: нужны workflow-editor, workflow-preferences
-- `workflow-tabs`: нужны workflow-git, workflow-editor, workflow-diff, workflow-new, workflow-preferences
+- `workflow-tabs`: нужны workflow-git, workflow-close, workflow-editor, workflow-diff, workflow-new, workflow-preferences
 - `workflow-sidebar`: нужны workflow-preferences
 - `workflow-telegram-chats`: нужны workflow-preferences
 - `workflow-telegram`: нужны workflow-telegram-menu, workflow-preferences
@@ -94,13 +112,19 @@ Original Workflow code is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOT
 
 ## Клавиши
 
-Справка по клавишам (workflow-keys) и окно чатов Telegram (workflow-telegram-chats) открываются только клавишей, в палитре их нет. Архив клавиши не назначает. Впишите свободные сочетания в keys.json сами, например:
+Справка по клавишам (workflow-keys) и окно чатов Telegram (workflow-telegram-chats) открываются только клавишей, в палитре их нет. Крестик вкладки или панели с агентом спрашивает сразу после установки. Без агента вкладка закрывается сразу, кроме последней: Herdr спросит о закрытии пространства. Пункт Close в контекстном меню и закрытие пространства обходят диалог. Для Cmd+W и Cmd+Shift+W добавьте обе секции в keys.json. Установщик клавиши не меняет.
 
 ```json
 {
   "layout:herdr-workflow": {
     "cmd-/": "mod.open:workflow-keys",
-    "cmd-alt-t": "mod.open:workflow-telegram-chats"
+    "cmd-alt-t": "mod.open:workflow-telegram-chats",
+    "cmd-w": "workflow-tabs.close-tab",
+    "cmd-shift-w": "workflow-tabs.close-pane"
+  },
+  "mod:workflow-close": {
+    "cmd-w": "workflow-close.tab",
+    "cmd-shift-w": "workflow-close.pane"
   }
 }
 ```
